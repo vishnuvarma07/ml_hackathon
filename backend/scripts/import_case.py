@@ -53,6 +53,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path, help="Checkpoint that produced --forecast and --metrics")
     parser.add_argument("--metrics", type=Path)
     parser.add_argument("--patient-id")
+    parser.add_argument("--synthetic", action="store_true",
+                        help="Mark the case as synthetic test data (e.g. Kai's smoke fixture)")
     args = parser.parse_args()
     if not CASE_ID.match(args.case_id):
         parser.error("case-id: letters, digits, '-' and '_' only")
@@ -71,8 +73,8 @@ def main():
     manifest = {
         "contract_version": 1,
         "label": args.label,
-        "synthetic": False,
-        "description": ("NLST held-out case. Follow-up rigidly aligned to the earlier 2 mm grid by "
+        "synthetic": args.synthetic,
+        "description": "SYNTHETIC test fixture. Not patient data." if args.synthetic else ("NLST held-out case. Follow-up rigidly aligned to the earlier 2 mm grid by "
                         "src.preprocess. Research prototype, not for clinical use."),
         "volumes": {"earlier": {"file": "case.npz", "key": "hu"},
                     "actual": {"file": "case.npz", "key": "later"}},
@@ -89,17 +91,18 @@ def main():
                            "checkpoint_sha256": sha256(args.checkpoint) if args.checkpoint else None}}
     if args.metrics:
         report = json.loads(args.metrics.read_text(encoding="utf-8"))
+        source = "/".join(args.metrics.parts[-3:])   # e.g. reports/cohort150/metrics.json
         rows = [r for r in report["patients"] if str(r["patient_id"]) == str(args.patient_id)]
         if len(rows) != 1:
             parser.error("patient-id not found exactly once in the metrics file")
         manifest["measured_metrics"] = {
-            "source": args.metrics.as_posix(), "checkpoint": checkpoint,
+            "source": source, "checkpoint": checkpoint,
             "case": metric_block(rows[0]),
             "cohort": {"patients": len(report["patients"]), **metric_block(report["metrics"])},
         }
         cohort = folder.parent.parent / "metrics" / "cohort.json"
         cohort.parent.mkdir(parents=True, exist_ok=True)
-        cohort.write_text(json.dumps({"source": args.metrics.as_posix(), "checkpoint": checkpoint,
+        cohort.write_text(json.dumps({"source": source, "checkpoint": checkpoint,
                                       **manifest["measured_metrics"]["cohort"]}, indent=2), encoding="utf-8")
     (folder / "case.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Imported {args.case_id} into {folder}")
