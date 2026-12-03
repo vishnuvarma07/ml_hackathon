@@ -1,5 +1,7 @@
 # LungTwin product layer: handoff (December 3, 2026)
 
+> **Kai: start with [STATUS-FOR-KAI.md](STATUS-FOR-KAI.md)** — what's done and your checklist.
+
 For Codex (continue implementation; do not restart) and Kai. Demo: **December 7**. Research prototype,
 not a clinical tool.
 
@@ -61,7 +63,7 @@ cd ../frontend && npm install && npm run dev             # http://localhost:5173
 
 ```powershell
 Set-Location D:\LungTwin
-git fetch; git switch product/viewer-api
+git switch main; git pull
 .\.venv\Scripts\python.exe -m pip install fastapi==0.115.12 uvicorn==0.34.2 httpx==0.28.1 pytest==8.3.5
 Set-Location frontend; npm install; npm run build; Set-Location ..    # needs Node 18+; or copy frontend/dist from a dev machine
 $env:LUNGTWIN_CHECKPOINT = "D:\LungTwin\models\cohort150.pt"
@@ -132,8 +134,8 @@ docs/integration-contract.md   the contract
 demo_data/                     (git-ignored) cases, jobs, imported metrics
 ```
 
-**Branch:** `product/viewer-api`, branched from `origin/main` at `d763639`. All work is committed on
-this branch (see `git log origin/main..`). It has not been pushed or merged yet.
+**Branch:** all product work is merged into `main` (fast-forward, December 3). `product/viewer-api` is kept
+only as history.
 
 ## Prioritized tasks for Codex
 
