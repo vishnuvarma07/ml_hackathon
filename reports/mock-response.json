@@ -1,0 +1,1 @@
+{"contract_version":1,"status":"complete","mode":"mock","output_ref":"job-001/mock.npz","shape_zyx":[48,40,40],"spacing_xyz_mm":[2,2,2],"intensity_unit":"HU"}
