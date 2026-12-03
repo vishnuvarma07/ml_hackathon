@@ -1,7 +1,10 @@
 """Convert legacy chest CT to HU on an earlier-scan LPS grid."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 from pathlib import Path
+from threading import Lock
+import time
 
 import numpy as np
 import pydicom
@@ -13,6 +16,7 @@ from .data import PLAN, ROOT, save, validate
 PROCESSED = ROOT / "manifests/processed.json"
 LOW, HIGH = -1000, 400
 SPACING = (2.0, 2.0, 2.0)
+PLOT_LOCK = Lock()
 
 
 def load_series(directory, uid=None, patient=None, minimum=40, expected=None):
@@ -153,34 +157,79 @@ def write_qc(path, earlier, later, mask):
     plt.close(fig)
 
 
-def process(manifest=PLAN, output=PROCESSED):
+def process_pair(pair, destination):
+    try:
+        scans = [load_series(ROOT / "raw" / entry["series_id"], entry["series_id"],
+                             pair["patient_id"], expected=entry) for entry in pair["scans"]]
+        fixed = prepare_earlier(scans[0])
+        fields = volume_fields(fixed)
+        mask = lung_mask(fields["hu"])
+        later, covered, transform = align(fixed, scans[1], mask)
+        path = destination / (pair["scans"][0]["series_id"] + ".npz")
+        sitk.WriteTransform(transform, str(path.with_suffix(".h5")))
+        with PLOT_LOCK:
+            write_qc(path.with_suffix(".png"), fields["hu"], later, mask)
+        temp = path.with_suffix(".tmp.npz")
+        np.savez_compressed(temp, **fields, later=later, lung=mask, covered=covered)
+        temp.replace(path)
+        pair.update(path=path.as_posix(), preprocessing_status="ready",
+                    lung_coverage=float(covered[mask].mean()),
+                    qc_image=path.with_suffix(".png").as_posix())
+    except (RuntimeError, ValueError, OSError, AttributeError) as error:
+        pair.update(preprocessing_status="failed", error=str(error))
+    return pair
+
+
+def process(manifest=PLAN, output=PROCESSED, reuse=None, workers=1, await_raw_seconds=0):
     pairs = json.loads(manifest.read_text(encoding="utf-8"))
     validate(pairs)
     destination = ROOT / "processed"
     if output.resolve() != PROCESSED.resolve():
         destination /= output.stem
-    for pair in pairs:
-        try:
-            scans = []
-            for entry in pair["scans"]:
-                uid = entry["series_id"]
-                scans.append(load_series(ROOT / "raw" / uid, uid, pair["patient_id"], expected=entry))
-            fixed = prepare_earlier(scans[0])
-            fields = volume_fields(fixed)
-            mask = lung_mask(fields["hu"])
-            later, covered, transform = align(fixed, scans[1], mask)
-            path = destination / (pair["scans"][0]["series_id"] + ".npz")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            sitk.WriteTransform(transform, str(path.with_suffix(".h5")))
-            write_qc(path.with_suffix(".png"), fields["hu"], later, mask)
-            temp = path.with_suffix(".tmp.npz")
-            np.savez_compressed(temp, **fields, later=later, lung=mask, covered=covered)
-            temp.replace(path)
-            pair.update(path=path.as_posix(), preprocessing_status="ready",
-                        lung_coverage=float(covered[mask].mean()),
-                        qc_image=path.with_suffix(".png").as_posix())
-        except (RuntimeError, ValueError, OSError, AttributeError) as error:
-            pair.update(preprocessing_status="failed", error=str(error))
+    destination.mkdir(parents=True, exist_ok=True)
+    previous = {}
+    if reuse:
+        rows = json.loads(reuse.read_text(encoding="utf-8"))
+        validate(rows)
+        previous = {r["patient_id"]: r for r in rows}
+    pending = []
+    for index, pair in enumerate(pairs):
+        prior = previous.get(pair["patient_id"])
+        if (prior and prior["scans"] == pair["scans"] and prior["split"] == pair["split"]
+                and (prior["preprocessing_status"] == "failed"
+                     or (prior["preprocessing_status"] == "ready" and
+                         Path(prior["path"]).is_file() and Path(prior["qc_image"]).is_file()))):
+            pairs[index] = prior
+        else:
+            pending.append((index, pair))
+    if workers > 1:
+        sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
+    count = len(pairs) - len(pending)
+    deadline = time.monotonic() + await_raw_seconds
+    print(f"Reused {count}/{len(pairs)} unchanged QC records", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = {}
+        while pending or tasks:
+            expired = time.monotonic() >= deadline
+            waiting = []
+            for index, pair in pending:
+                ready = all((ROOT / "raw" / scan["series_id"]).is_dir() for scan in pair["scans"])
+                if (ready or expired) and len(tasks) < workers:
+                    tasks[pool.submit(process_pair, pair, destination)] = index
+                else:
+                    waiting.append((index, pair))
+            pending = waiting
+            if not tasks:
+                time.sleep(2)
+                continue
+            done, _ = wait(tasks, timeout=2, return_when=FIRST_COMPLETED)
+            for task in done:
+                pair = task.result()
+                pairs[tasks.pop(task)] = pair
+                count += 1
+                print(f"QC {count}/{len(pairs)}: {pair['split']} {pair['preprocessing_status']}", flush=True)
+            if done:
+                save(output, pairs)
     save(output, pairs)
     print(f"{sum(p['preprocessing_status'] == 'ready' for p in pairs)}/{len(pairs)} pairs ready")
     if any(p["preprocessing_status"] != "ready" for p in pairs):
@@ -198,10 +247,13 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     parser.add_argument("--manifest", type=Path, default=PLAN)
     parser.add_argument("--qc-manifest", type=Path, default=PROCESSED)
+    parser.add_argument("--reuse-qc", type=Path)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--await-raw-seconds", type=int, default=0)
     args = parser.parse_args()
     if args.dicom and args.output:
         input_only(args.dicom, args.output)
     elif args.dicom or args.output:
         parser.error("--dicom and --output must be used together")
     else:
-        process(args.manifest, args.qc_manifest)
+        process(args.manifest, args.qc_manifest, args.reuse_qc, args.workers, args.await_raw_seconds)

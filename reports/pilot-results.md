@@ -27,3 +27,14 @@ Training took 11.34 s, with 105.3 MiB allocated and 126 MiB reserved at peak. Th
 ## Interpretation
 
 The primary metric is per-patient MAE in clipped HU within the earlier heuristic lung mask and the later scan's field of view. Macro averages weight each patient equally. Absolute-error maps share a fixed HU scale. Rigid alignment leaves breathing and acquisition differences, the mask is approximate, and the visibly smoother output can lower MAE while losing detail. The cohort is small and selected via nodule-annotation metadata. The results establish an end-to-end research workflow. They do not establish reliable disease forecasting, diagnostic performance, or generalization.
+
+## Larger-cohort updates
+
+The 60-patient run accepted 58 pairs and trained from scratch on 34 patients for 6,000 updates with 64³ patches. Full-volume validation selected step 2,250. The 84-patient run accepted 82 pairs and fine-tuned the selected weights on 50 patients for 3,000 updates. Validation selected step 2,400. The two rejected cases remained in their original training split and were excluded for irregular slice geometry.
+
+| Fresh test cohort | Copy T0 lung MAE | Starting comparison | New checkpoint |
+|---|---:|---:|---:|
+| 10 fresh patients after the 60-patient run | 104.29 HU | 93.76 HU (demo model) | 90.54 HU |
+| 4 different fresh patients after the 84-patient run | 184.41 HU | 165.98 HU (60-patient model) | 164.15 HU |
+
+The comparisons are paired within each row. Mean lung-surface distance from heuristic masks was 2.25 mm for copy T0 and 2.27 mm for the 60-patient forecast on the first cohort. On the second cohort it was 3.27 mm for copy T0 and 3.33 mm for the fine-tune. Both intensity forecasts improved over their starting comparisons. The outer-surface metric did not beat copying T0. Lesion preservation and clinical usefulness remain unmeasured.

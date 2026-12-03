@@ -5,10 +5,11 @@ import os
 import time
 
 import numpy as np
+from scipy import ndimage
 import torch
 from torch import nn
 
-from .preprocess import HIGH, LOW
+from .preprocess import HIGH, LOW, lung_mask
 
 
 def normalize(hu):
@@ -78,7 +79,16 @@ def forecast(model, hu, patch, device):
     return result.clip(0, 1) * (HIGH - LOW) + LOW
 
 
-def infer(source, output, checkpoint, mock, device):
+def blend_boundary(earlier, prediction, spacing_xyz, width_mm):
+    mask = lung_mask(earlier)
+    surface = mask & ~ndimage.binary_erosion(mask)
+    distance = ndimage.distance_transform_edt(~surface, sampling=spacing_xyz[::-1])
+    amount = np.minimum(distance / width_mm, 1).astype(np.float32)
+    baseline = earlier.clip(LOW, HIGH)
+    return baseline + amount * (prediction - baseline)
+
+
+def infer(source, output, checkpoint, mock, device, boundary_mm=None):
     started = time.perf_counter()
     with np.load(source, allow_pickle=False) as case:
         fields = {key: case[key] for key in ("hu", "spacing_xyz", "origin_xyz", "direction_xyz")}
@@ -96,6 +106,8 @@ def infer(source, output, checkpoint, mock, device):
             torch.cuda.reset_peak_memory_stats(device)
         model = load_model(checkpoint, device)
         fields["hu"] = forecast(model, hu, model.patch, device)
+        if boundary_mm is not None:
+            fields["hu"] = blend_boundary(hu, fields["hu"], fields["spacing_xyz"], boundary_mm)
     np.savez_compressed(output, **fields)
     print(f"{'mock' if mock else 'model'} inference and write: {time.perf_counter() - started:.2f}s")
     if not mock and device.type == "cuda":
@@ -120,5 +132,10 @@ if __name__ == "__main__":
     mode.add_argument("--checkpoint")
     mode.add_argument("--mock", action="store_true")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--boundary-mm", type=float,
+                        help="Experimental width for retaining T0 detail near the lung surface")
     args = parser.parse_args()
-    infer(args.source, args.output, args.checkpoint, args.mock, torch.device(args.device))
+    if args.boundary_mm is not None and (args.mock or not np.isfinite(args.boundary_mm) or args.boundary_mm <= 0):
+        parser.error("--boundary-mm requires a checkpoint and a finite positive width")
+    infer(args.source, args.output, args.checkpoint, args.mock, torch.device(args.device),
+          args.boundary_mm)

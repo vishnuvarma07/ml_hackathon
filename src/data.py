@@ -1,5 +1,6 @@
 """Build a bounded NLST download plan and fetch only approved series."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import hashlib
 import io
@@ -9,6 +10,8 @@ import re
 import shutil
 import stat
 import tempfile
+from threading import Lock, local
+import time
 import zipfile
 
 import requests
@@ -19,6 +22,7 @@ API = "https://nlst.cancerimagingarchive.net/nbia-api"
 CSV = "https://zenodo.org/records/16792855/files/nodule_location_globAttCRNN.csv"
 MD5 = "4aa7f52179cbe9c87e4b9dfcc2c8918b"
 LIMIT = 2 * 1024**3
+MAX_PATIENTS = 160
 
 
 def save(path, value):
@@ -39,7 +43,7 @@ def session():
     return client
 
 
-def plan(count, seed, output=PLAN, base=None):
+def plan(count, seed, output=PLAN, base=None, limit=LIMIT):
     if base and base.resolve() == output.resolve():
         raise ValueError("Use a distinct output path to preserve the frozen base manifest")
     existing = json.loads(base.read_text(encoding="utf-8")) if base else []
@@ -103,14 +107,14 @@ def plan(count, seed, output=PLAN, base=None):
     pairs = existing + pairs
     validate(pairs)
     total = sum(scan["bytes"] for pair in pairs for scan in pair["scans"])
-    if not 0 < total <= LIMIT:
-        raise ValueError("Catalog estimate exceeds the 2 GiB pilot cap")
+    if not 0 < total <= limit:
+        raise ValueError("Catalog estimate exceeds the selected download cap")
     save(output, pairs)
     print(f"{len(pairs)} patients, {2 * len(pairs)} series, {total:,} catalog bytes ({total / 1024**3:.2f} GiB)")
     pending = sum(scan["bytes"] for pair in pairs for scan in pair["scans"]
                   if not (ROOT / "raw" / scan["series_id"]).exists())
     print(f"Not yet present: {pending:,} catalog bytes ({pending / 1024**3:.2f} GiB)")
-    print(rf".\.venv\Scripts\python.exe -m src.data download --approve --manifest {output}")
+    print(rf".\.venv\Scripts\python.exe -m src.data download --approve --manifest {output} --max-gib {limit // 1024**3}")
 
 
 def validate(pairs):
@@ -129,35 +133,48 @@ def validate(pairs):
             series.add(uid)
 
 
-def download(manifest=PLAN):
+def download(manifest=PLAN, limit=LIMIT, workers=1):
     pairs = json.loads(manifest.read_text(encoding="utf-8"))
     validate(pairs)
     scans = [scan for pair in pairs for scan in pair["scans"]]
-    if (not 3 <= len(pairs) <= 12 or any(scan["bytes"] <= 0 for scan in scans)
-            or sum(scan["bytes"] for scan in scans) > LIMIT):
-        raise ValueError("Pilot exceeds allowed size")
+    if (not 3 <= len(pairs) <= MAX_PATIENTS or any(scan["bytes"] <= 0 for scan in scans)
+            or sum(scan["bytes"] for scan in scans) > limit):
+        raise ValueError("Manifest exceeds selected cohort size or byte cap")
     raw = ROOT / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    client = session()
-    transferred = 0
+    pending = []
     for scan in scans:
+        destination = raw / scan["series_id"]
+        if not destination.exists():
+            pending.append(scan)
+        elif len(list(destination.glob("*.dcm"))) != scan["images"]:
+            raise ValueError("An existing series directory has an unexpected slice count")
+    required = sum(scan["bytes"] for scan in pending) + workers * max(scan["bytes"] for scan in scans)
+    if pending and shutil.disk_usage(raw).free < required:
+        raise ValueError("Insufficient space for the missing scans and temporary ZIP files")
+    print(f"{len(scans) - len(pending)}/{len(scans)} series already present", flush=True)
+    transferred = 0
+    mutex = Lock()
+    connections = local()
+
+    def fetch(scan):
+        nonlocal transferred
         uid = scan["series_id"]
         destination = raw / uid
-        if destination.exists():
-            if len(list(destination.glob("*.dcm"))) != scan["images"]:
-                raise ValueError(f"Incomplete existing series directory: {destination}")
-            continue
         with tempfile.TemporaryDirectory(dir=raw) as tmp:
             tmp = Path(tmp)
             archive = tmp / "series.zip"
-            with client.get(API + "/services/v2/getImage", params={"SeriesInstanceUID": uid},
+            if not hasattr(connections, "client"):
+                connections.client = session()
+            with connections.client.get(API + "/services/v2/getImage", params={"SeriesInstanceUID": uid},
                             stream=True, timeout=(15, 90)) as response:
                 response.raise_for_status()
                 with archive.open("wb") as output:
                     for block in response.iter_content(1024 * 1024):
-                        transferred += len(block)
-                        if transferred > LIMIT:
-                            raise ValueError("Transfer exceeded 2 GiB cap")
+                        with mutex:
+                            transferred += len(block)
+                            if transferred > limit:
+                                raise ValueError("Transfer exceeded selected byte cap")
                         output.write(block)
             extracted = tmp / "dicom"
             extracted.mkdir()
@@ -165,27 +182,60 @@ def download(manifest=PLAN):
                 members = [entry for entry in source.infolist() if not entry.is_dir()
                            and not stat.S_ISLNK(entry.external_attr >> 16)
                            and Path(entry.filename).suffix.lower() == ".dcm"]
-                if len(members) != scan["images"] or sum(m.file_size for m in members) > LIMIT:
+                if len(members) != scan["images"] or sum(m.file_size for m in members) > 2 * scan["bytes"]:
                     raise ValueError("Unexpected DICOM count or expanded size")
                 for index, member in enumerate(members):
                     with source.open(member) as data, (extracted / f"{index:04}.dcm").open("wb") as out:
                         shutil.copyfileobj(data, out)
             extracted.rename(destination)
-        print(f"Downloaded series with {scan['images']} slices", flush=True)
+
+    def retry(scan):
+        for attempt in range(3):
+            try:
+                fetch(scan)
+                return
+            except (requests.RequestException, zipfile.BadZipFile) as error:
+                if attempt == 2:
+                    raise
+                if isinstance(error, requests.HTTPError) and error.response.status_code == 401:
+                    if hasattr(connections, "client"):
+                        connections.client.close()
+                        del connections.client
+                time.sleep(2 ** attempt)
+
+    failures = 0
+    ready = len(scans) - len(pending)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = [pool.submit(retry, scan) for scan in pending]
+        for task in as_completed(tasks):
+            try:
+                task.result()
+                ready += 1
+                print(f"Downloaded and verified {ready}/{len(scans)} series", flush=True)
+            except (requests.RequestException, zipfile.BadZipFile, OSError, ValueError) as error:
+                failures += 1
+                print(f"Series download failed ({type(error).__name__})", flush=True)
+    if failures:
+        raise RuntimeError(f"{failures} series failed. Rerun to resume missing series.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "download"])
-    parser.add_argument("--patients", type=int, choices=range(3, 13), default=6)
+    parser.add_argument("--patients", type=int, default=6)
+    parser.add_argument("--max-gib", type=int, choices=(2, 4, 8, 12, 24, 32), default=2)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--approve", action="store_true")
     parser.add_argument("--manifest", type=Path, default=PLAN)
     parser.add_argument("--extend-from", type=Path)
     args = parser.parse_args()
+    limit = args.max_gib * 1024**3
     if args.action == "plan":
-        plan(args.patients, args.seed, args.manifest, args.extend_from)
+        if not 3 <= args.patients <= MAX_PATIENTS:
+            parser.error(f"--patients must be between 3 and {MAX_PATIENTS}")
+        plan(args.patients, args.seed, args.manifest, args.extend_from, limit)
     elif args.approve:
-        download(args.manifest)
+        download(args.manifest, limit, args.workers)
     else:
         parser.error("Review the plan and rerun with --approve")

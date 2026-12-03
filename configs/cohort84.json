@@ -1,0 +1,12 @@
+{
+  "seed": 43,
+  "patch": 64,
+  "width": 16,
+  "steps": 3000,
+  "validation_every": 600,
+  "learning_rate": 0.0001,
+  "minimum_learning_rate": 0.00002,
+  "full_volume_validation": true,
+  "disk_cache": true,
+  "warm_start": "models/cohort60.pt"
+}

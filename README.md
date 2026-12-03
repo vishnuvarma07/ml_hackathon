@@ -56,3 +56,31 @@ To extend the pilot, freeze a separate manifest and review the additional byte e
 Inspect the manifest and overlays before the baseline or training. Preprocessing writes all QC outcomes and exits nonzero if any pair fails. Training and evaluation read only ready patients from their designated split. The checkpoint is selected using fixed validation patches. The adjacent JSON records the configuration, manifest hash, validation history and CUDA training memory. The evaluation report records patient-level MAE and full-volume inference time and memory. Its comparison figures show absolute error on the same matched slice, with a cyan outline indicating the evaluation lung mask.
 
 See the [real CT results](reports/pilot-results.md) for QC counts, the comparison with copying T0, and standalone inference timings.
+
+## Larger-cohort run
+
+Use a distinct local manifest and checkpoint to preserve the demo. The following commands assume the 24-patient metadata-only manifest exists. Review the catalog estimate before downloading.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m src.data plan --patients 60 --max-gib 12 --seed 42 --extend-from data/manifests/next-cohort-metadata-only.json --manifest data/manifests/cohort60.json
+.\.venv\Scripts\python.exe -m src.data download --approve --manifest data/manifests/cohort60.json --max-gib 12 --workers 4
+.\.venv\Scripts\python.exe -m src.preprocess --manifest data/manifests/cohort60.json --qc-manifest data/manifests/cohort60-processed.json --reuse-qc data/manifests/expanded-processed.json --workers 3
+.\.venv\Scripts\python.exe -m src.train --config configs/cohort60.json --manifest data/manifests/cohort60-processed.json --checkpoint models/cohort60.pt
+.\.venv\Scripts\python.exe -m src.evaluate --manifest data/manifests/cohort60-processed.json --exclude-manifest data/manifests/expanded-processed.json --checkpoint models/cohort60.pt --output reports/cohort60 --geometry
+~~~
+
+For overlapping downloads and QC, launch preprocessing in a second shell with `--await-raw-seconds 1200`. Inspect the complete QC manifest before any training. A nonzero preprocessing exit can indicate that QC finished with rejected pairs. Review the failures and retain the original splits. The larger run uses memory-mapped training arrays and selects the best checkpoint on patient-averaged full-volume validation lung MAE. Geometry metrics compare heuristic masks over the common field of view and report the number of comparable cases.
+
+The second expansion uses the same workflow with a new frozen manifest and `configs/cohort84.json`. The config initializes from `models/cohort60.pt`, runs 3,000 updates with a lower learning rate, and keeps the starting checkpoint when no later validation score improves. Use `--exclude-manifest data/manifests/cohort60-processed.json` for the fresh test comparison. Compare both checkpoints on these same patients before selecting a candidate for a new independent evaluation.
+
+To expand to 150 matched patients, preserve the 84-patient split assignments and use a separate checkpoint:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m src.data plan --patients 150 --max-gib 32 --seed 44 --extend-from data/manifests/cohort84.json --manifest data/manifests/cohort150.json
+.\.venv\Scripts\python.exe -m src.data download --approve --manifest data/manifests/cohort150.json --max-gib 32 --workers 4
+.\.venv\Scripts\python.exe -m src.preprocess --manifest data/manifests/cohort150.json --qc-manifest data/manifests/cohort150-processed.json --reuse-qc data/manifests/cohort84-processed.json --workers 3
+.\.venv\Scripts\python.exe -m src.train --config configs/cohort150.json --manifest data/manifests/cohort150-processed.json --checkpoint models/cohort150.pt
+.\.venv\Scripts\python.exe -m src.evaluate --manifest data/manifests/cohort150-processed.json --exclude-manifest data/manifests/cohort84-processed.json --checkpoint models/cohort150.pt --output reports/cohort150 --geometry
+~~~
+
+Score `models/cohort84.pt` on those same new test patients in a separate output directory. Keep the dataset files, forecasts, and checkpoints local.
