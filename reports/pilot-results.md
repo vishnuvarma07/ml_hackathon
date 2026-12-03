@@ -38,3 +38,17 @@ The 60-patient run accepted 58 pairs and trained from scratch on 34 patients for
 | 4 different fresh patients after the 84-patient run | 184.41 HU | 165.98 HU (60-patient model) | 164.15 HU |
 
 The comparisons are paired within each row. Mean lung-surface distance from heuristic masks was 2.25 mm for copy T0 and 2.27 mm for the 60-patient forecast on the first cohort. On the second cohort it was 3.27 mm for copy T0 and 3.33 mm for the fine-tune. Both intensity forecasts improved over their starting comparisons. The outer-surface metric did not beat copying T0. Lesion preservation and clinical usefulness remain unmeasured.
+
+## 150-patient expansion
+
+Downloaded 300 series from 150 patients, totaling 21.87 GiB of DICOM data. Six pairs failed slice geometry QC. The accepted cohort contains 86 training, 30 validation, and 28 held-out patients. The final benchmark includes the 12 QC-passing test patients who were absent from the earlier 84-patient cohort.
+
+The fine-tune started at the 84-patient checkpoint and completed 4,500 updates with 64³ patches. Full-volume validation improved from 96.68 to 96.08 HU and selected step 4,500.
+
+| Method on the same 12 patients | Lung MAE | Full-overlap MAE | Mean surface distance |
+|---|---:|---:|---:|
+| Copy T0 | 86.61 HU | 91.11 HU | 2.084 mm |
+| 84-patient checkpoint | 75.78 HU | 81.44 HU | 2.098 mm |
+| 150-patient checkpoint | 74.30 HU | 80.21 HU | 2.079 mm |
+
+The new checkpoint had lower lung MAE than copy T0 on all 12 patients and lower MAE than the previous checkpoint on 9 of 12. Surface metrics use automatically extracted masks. The new mean surface distance was effectively tied with copying T0, and its 95th-percentile surface distance was slightly higher than the copy baseline. These results support an intensity-forecast improvement. They do not establish better lung boundary accuracy, lesion preservation, or clinical usefulness.
