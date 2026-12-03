@@ -55,14 +55,15 @@ class ModelAdapter:
             return {"available": False, "reason": "Model code src/model.py not found (check LUNGTWIN_ML_ROOT)."}
         if not self._python_has_torch():
             return {"available": False,
-                    "reason": "The model Python environment cannot import torch (set LUNGTWIN_PYTHON)."}
+                    "reason": "The model Python environment cannot import torch/scipy/SimpleITK/pydicom "
+                              "(set LUNGTWIN_PYTHON to Kai's .venv python)."}
         return {"available": True, "checkpoint": ckpt.name, "device": self.settings.model_device,
                 "busy": self._lock.locked()}
 
     def _python_has_torch(self) -> bool:
         if self._torch_ok is None:
             try:
-                result = subprocess.run([self.settings.model_python, "-c", "import torch, scipy"],
+                result = subprocess.run([self.settings.model_python, "-c", "import torch, scipy, SimpleITK, pydicom"],
                                         capture_output=True, timeout=60)
                 self._torch_ok = result.returncode == 0
             except (OSError, subprocess.TimeoutExpired):

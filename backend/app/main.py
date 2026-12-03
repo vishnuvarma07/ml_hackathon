@@ -4,9 +4,10 @@ import json
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from .cases import CaseError, CaseStore
-from .config import load_settings
+from .config import REPO_ROOT, load_settings
 from .model_adapter import ModelAdapter, ModelUnavailable, PredictionFailed
 from .volumes import VolumeError, encode, write_npz
 
@@ -92,6 +93,11 @@ def create_app(settings=None) -> FastAPI:
         if not path.is_file():
             return {"available": False, "message": "No measured cohort metrics have been imported."}
         return {"available": True, **json.loads(path.read_text(encoding="utf-8"))}
+
+    # Single-process demo: serve the built frontend (npm run build) if present.
+    dist = REPO_ROOT / "frontend" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="frontend")
 
     return app
 
