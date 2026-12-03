@@ -19,3 +19,22 @@
 !/models/.gitkeep
 !/notebooks/
 !/notebooks/.gitkeep
+# Product layer (backend, frontend, docs). Data in demo_data/, venvs and node_modules stay untracked.
+!/backend/
+!/backend/requirements.txt
+!/backend/app/
+!/backend/app/*.py
+!/backend/scripts/
+!/backend/scripts/*.py
+!/backend/tests/
+!/backend/tests/*.py
+!/frontend/
+!/frontend/package.json
+!/frontend/package-lock.json
+!/frontend/index.html
+!/frontend/vite.config.ts
+!/frontend/tsconfig.json
+!/frontend/src/
+!/frontend/src/**
+!/docs/
+!/docs/*.md

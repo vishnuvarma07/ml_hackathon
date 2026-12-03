@@ -1,0 +1,99 @@
+"""LungTwin demo API. Run: uvicorn app.main:app --port 8000 (from backend/)."""
+import json
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, Response
+
+from .cases import CaseError, CaseStore
+from .config import load_settings
+from .model_adapter import ModelAdapter, ModelUnavailable, PredictionFailed
+from .volumes import VolumeError, encode, write_npz
+
+DISCLAIMER = "Research prototype. Not for clinical use."
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        self.status, self.code, self.message = status, code, message
+
+
+def create_app(settings=None) -> FastAPI:
+    settings = settings or load_settings()
+    store = CaseStore(settings.data_dir)
+    adapter = ModelAdapter(settings)
+    app = FastAPI(title="LungTwin demo API", version="1")
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.state.settings, app.state.store, app.state.adapter = settings, store, adapter
+
+    @app.exception_handler(ApiError)
+    async def api_error(_: Request, error: ApiError):
+        return JSONResponse({"error": {"code": error.code, "message": error.message}}, error.status)
+
+    def guarded(call):
+        try:
+            return call()
+        except CaseError as error:
+            raise ApiError(404, "not_found", str(error)) from error
+        except VolumeError as error:
+            raise ApiError(422, "volume_error", str(error)) from error
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "disclaimer": DISCLAIMER, "cases": len(store.ids()),
+                "model": adapter.status()}
+
+    @app.get("/api/model")
+    def model_status():
+        return adapter.status()
+
+    @app.get("/api/cases")
+    def list_cases():
+        cases = []
+        for case_id in store.ids():
+            try:
+                cases.append(store.summary(case_id))
+            except CaseError as error:
+                cases.append({"case_id": case_id, "label": case_id, "error": str(error)})
+        return {"cases": cases, "disclaimer": DISCLAIMER}
+
+    @app.get("/api/cases/{case_id}")
+    def case_detail(case_id: str):
+        return guarded(lambda: store.detail(case_id))
+
+    @app.get("/api/cases/{case_id}/volumes/{kind}")
+    def volume_bytes(case_id: str, kind: str):
+        volume, meta = guarded(lambda: store.volume(case_id, kind))
+        body, dtype = encode(volume)
+        headers = {"X-Volume-Meta": json.dumps({**meta, "dtype": dtype}, separators=(",", ":")),
+                   "Cache-Control": "no-store"}
+        return Response(body, media_type="application/octet-stream", headers=headers)
+
+    @app.post("/api/cases/{case_id}/predict")
+    def predict(case_id: str):
+        manifest = guarded(lambda: store.manifest(case_id))
+        earlier, _ = guarded(lambda: store.volume(case_id, "earlier"))
+        try:
+            result = adapter.predict(earlier, settings.data_dir / "jobs")
+        except ModelUnavailable as error:
+            raise ApiError(503, "model_unavailable", str(error)) from error
+        except PredictionFailed as error:
+            raise ApiError(500, "prediction_failed", str(error)) from error
+        folder = store.directory(case_id) / "predictions"
+        provenance = {**result.provenance, "input_synthetic": bool(manifest.get("synthetic"))}
+        write_npz(folder / "latest.npz", result.volume)
+        (folder / "latest.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+        _, meta = guarded(lambda: store.volume(case_id, "predicted"))
+        return {"status": "complete", "volume": meta}
+
+    @app.get("/api/metrics")
+    def cohort_metrics():
+        path = settings.data_dir / "metrics" / "cohort.json"
+        if not path.is_file():
+            return {"available": False, "message": "No measured cohort metrics have been imported."}
+        return {"available": True, **json.loads(path.read_text(encoding="utf-8"))}
+
+    return app
+
+
+app = create_app()
