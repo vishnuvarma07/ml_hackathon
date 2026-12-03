@@ -1,12 +1,14 @@
 """Train from scratch on fixed-size 3D patches using patient-level splits."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
 
-from .data import validate
+from .data import save, validate
 from .model import ResidualUNet, configure, normalize
 from .preprocess import PROCESSED
 
@@ -20,16 +22,21 @@ def cases(manifest, split):
     return selected
 
 
-def sample(case, patch, rng, device):
+def load_case(case):
     with np.load(case["path"], allow_pickle=False) as data:
-        lung = data["lung"]
-        center = np.argwhere(lung)[rng.integers(lung.sum())]
-        starts = np.clip(center - patch // 2, 0, np.maximum(0, np.array(lung.shape) - patch))
-        key = tuple(slice(s, s + patch) for s in starts)
-        pad = [(0, max(0, patch - n)) for n in lung.shape]
-        x = np.pad(normalize(data["hu"][key]), pad)
-        y = np.pad(normalize(data["later"][key]), pad)
-        covered = np.pad(data["covered"][key], pad)
+        covered = data["covered"]
+        return data["hu"], data["later"], covered, np.argwhere(data["lung"] & covered)
+
+
+def sample(case, patch, rng, device):
+    earlier, later, overlap, centers = case
+    center = centers[rng.integers(len(centers))]
+    starts = np.clip(center - patch // 2, 0, np.maximum(0, np.array(earlier.shape) - patch))
+    key = tuple(slice(s, s + patch) for s in starts)
+    pad = [(0, max(0, patch - n)) for n in earlier.shape]
+    x = np.pad(normalize(earlier[key]), pad)
+    y = np.pad(normalize(later[key]), pad)
+    covered = np.pad(overlap[key], pad)
     return tuple(torch.from_numpy(arr)[None, None].to(device) for arr in (x, y, covered))
 
 
@@ -42,14 +49,18 @@ def loss_on(model, batch, device):
 
 
 def train(config, manifest, checkpoint, device):
+    started = time.perf_counter()
     configure(config["seed"], device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     rng = np.random.default_rng(config["seed"])
-    train_rows = cases(manifest, "train")
-    val_rows = cases(manifest, "val")
+    train_rows = [load_case(row) for row in cases(manifest, "train")]
+    val_rows = [load_case(row) for row in cases(manifest, "val")]
     model = ResidualUNet(config["width"]).to(device)
     optim = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"])
     scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
     best = float("inf")
+    history = []
     for step in range(1, config["steps"] + 1):
         model.train()
         batch = sample(train_rows[rng.integers(len(train_rows))], config["patch"], rng, device)
@@ -68,14 +79,22 @@ def train(config, manifest, checkpoint, device):
                 raise ValueError("Validation loss is nonfinite")
             if score < best:
                 best = score
+                best_step = step
                 checkpoint.parent.mkdir(parents=True, exist_ok=True)
                 temp = checkpoint.with_suffix(".tmp")
-                torch.save(dict(width=config["width"], state=model.state_dict(), step=step,
+                torch.save(dict(width=config["width"], patch=config["patch"], state=model.state_dict(), step=step,
                                 validation_loss=float(score)), temp)
                 temp.replace(checkpoint)
             print(f"step={step} train={loss.item():.5f} val={score:.5f}", flush=True)
+            history.append(dict(step=step, train_loss=loss.item(), validation_loss=float(score)))
+    run = dict(config=config, train_patients=len(train_rows), val_patients=len(val_rows),
+               best_step=best_step, history=history, seconds=time.perf_counter() - started,
+               manifest_sha256=hashlib.sha256(Path(manifest).read_bytes()).hexdigest())
     if device.type == "cuda":
-        print(f"CUDA peak allocated MiB: {torch.cuda.max_memory_allocated(device) / 2**20:.1f}")
+        run.update(peak_allocated_mib=torch.cuda.max_memory_allocated(device) / 2**20,
+                   peak_reserved_mib=torch.cuda.max_memory_reserved(device) / 2**20)
+    save(checkpoint.with_suffix(".json"), run)
+    print(f"Training completed in {run['seconds']:.1f}s")
 
 
 if __name__ == "__main__":

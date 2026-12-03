@@ -39,7 +39,14 @@ def session():
     return client
 
 
-def plan(count, seed):
+def plan(count, seed, output=PLAN, base=None):
+    if base and base.resolve() == output.resolve():
+        raise ValueError("Use a distinct output path to preserve the frozen base manifest")
+    existing = json.loads(base.read_text(encoding="utf-8")) if base else []
+    validate(existing)
+    if len(existing) >= count:
+        raise ValueError("Expanded cohort must be larger than its frozen base")
+    prior = {pair["patient_id"] for pair in existing}
     response = requests.get(CSV, timeout=30)
     response.raise_for_status()
     if hashlib.md5(response.content).hexdigest() != MD5:
@@ -53,7 +60,7 @@ def plan(count, seed):
     skipped = 0
     checked = 0
     for patient, visits in sorted(candidates.items()):
-        if set(visits) != {"T0", "T1"}:
+        if patient in prior or set(visits) != {"T0", "T1"}:
             continue
         if checked >= count + 40:
             break
@@ -81,21 +88,29 @@ def plan(count, seed):
             continue
         pairs.append(dict(patient_id=patient, scans=selected, pairing_status="metadata_matched",
                           preprocessing_status="pending"))
-        if len(pairs) == count:
+        if len(pairs) + len(existing) == count:
             break
-    if len(pairs) != count:
+    if len(pairs) + len(existing) != count:
         raise ValueError(f"Only {len(pairs)} unambiguous pairs found, skipped {skipped}")
     ranked = sorted(pairs, key=lambda p: hashlib.sha256(f'{seed}:{p["patient_id"]}'.encode()).digest())
-    for index, pair in enumerate(ranked):
-        holdout_count = max(1, len(ranked) // 5)
-        pair["split"] = "test" if index < holdout_count else "val" if index < 2 * holdout_count else "train"
+    holdout_count = max(1, count // 5)
+    for split in ("test", "val"):
+        needed = max(0, holdout_count - sum(pair["split"] == split for pair in existing))
+        for _ in range(needed):
+            ranked.pop(0)["split"] = split
+    for pair in ranked:
+        pair["split"] = "train"
+    pairs = existing + pairs
     validate(pairs)
     total = sum(scan["bytes"] for pair in pairs for scan in pair["scans"])
     if not 0 < total <= LIMIT:
         raise ValueError("Catalog estimate exceeds the 2 GiB pilot cap")
-    save(PLAN, pairs)
+    save(output, pairs)
     print(f"{len(pairs)} patients, {2 * len(pairs)} series, {total:,} catalog bytes ({total / 1024**3:.2f} GiB)")
-    print(r".\.venv\Scripts\python.exe -m src.data download --approve")
+    pending = sum(scan["bytes"] for pair in pairs for scan in pair["scans"]
+                  if not (ROOT / "raw" / scan["series_id"]).exists())
+    print(f"Not yet present: {pending:,} catalog bytes ({pending / 1024**3:.2f} GiB)")
+    print(rf".\.venv\Scripts\python.exe -m src.data download --approve --manifest {output}")
 
 
 def validate(pairs):
@@ -114,8 +129,8 @@ def validate(pairs):
             series.add(uid)
 
 
-def download():
-    pairs = json.loads(PLAN.read_text(encoding="utf-8"))
+def download(manifest=PLAN):
+    pairs = json.loads(manifest.read_text(encoding="utf-8"))
     validate(pairs)
     scans = [scan for pair in pairs for scan in pair["scans"]]
     if (not 3 <= len(pairs) <= 12 or any(scan["bytes"] <= 0 for scan in scans)
@@ -165,10 +180,12 @@ if __name__ == "__main__":
     parser.add_argument("--patients", type=int, choices=range(3, 13), default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--approve", action="store_true")
+    parser.add_argument("--manifest", type=Path, default=PLAN)
+    parser.add_argument("--extend-from", type=Path)
     args = parser.parse_args()
     if args.action == "plan":
-        plan(args.patients, args.seed)
+        plan(args.patients, args.seed, args.manifest, args.extend_from)
     elif args.approve:
-        download()
+        download(args.manifest)
     else:
         parser.error("Review the plan and rerun with --approve")

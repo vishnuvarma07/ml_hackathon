@@ -5,14 +5,8 @@
 - Python 3.12.10 x64 in D:\LungTwin\.venv, Git 2.56.1.windows.1, GitHub CLI 2.106.0.
 - pip check passed. CUDA tensor operation returned 14. Two deterministic mixed-precision optimizer steps with the pilot patch and width peaked at 105.3 MiB of PyTorch-allocated VRAM. That excludes memory reserved by the allocator and other processes.
 - The smoke test exercises synthetic DICOM-to-HU conversion, earlier-only geometry, rigid registration, full-volume inference, the copy baseline, masked MAE, matched slices and the mock contract.
-- TCIA guest metadata access and exact Zenodo joins worked for six T0/T1 patients. The 12-series catalog total is 852,990,694 bytes (0.79 GiB). Real DICOM QC and forecasting measurements are pending.
-- GitHub CLI needs interactive authentication. From PowerShell, run:
-
-~~~powershell
-& 'C:\Program Files\GitHub CLI\gh.exe' auth login --hostname github.com --git-protocol https --web
-Set-Location D:\LungTwin
-& 'C:\Program Files\GitHub CLI\gh.exe' repo create LungTwin --private --source . --remote origin --push
-~~~
+- TCIA guest metadata access and exact Zenodo joins worked for the initial six T0/T1 patients. The 12-series catalog total was 852,990,694 bytes (0.79 GiB). See [pilot results](pilot-results.md) for real-data verification.
+- The Windows checkout tracks `origin/main` in the shared GitHub repository. Keep clinical data, local manifests and checkpoints out of Git.
 
 ## Exact environment
 

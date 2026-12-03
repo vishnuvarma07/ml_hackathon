@@ -15,7 +15,7 @@ LOW, HIGH = -1000, 400
 SPACING = (2.0, 2.0, 2.0)
 
 
-def load_series(directory, uid=None, patient=None, minimum=40):
+def load_series(directory, uid=None, patient=None, minimum=40, expected=None):
     reader = sitk.ImageSeriesReader()
     ids = reader.GetGDCMSeriesIDs(str(directory))
     if uid is None:
@@ -25,12 +25,17 @@ def load_series(directory, uid=None, patient=None, minimum=40):
     files = reader.GetGDCMSeriesFileNames(str(directory), uid)
     if len(files) < minimum:
         raise ValueError("Too few slices")
+    if expected and len(files) != expected["images"]:
+        raise ValueError("DICOM slice count does not match the catalog")
     headers = [pydicom.dcmread(path, stop_before_pixels=True) for path in files]
     first = headers[0]
     if any(h.Modality != "CT" or "LOCALIZER" in h.get("ImageType", [])
            or h.get("RescaleType", "HU") != "HU" or "RescaleSlope" not in h
            or "RescaleIntercept" not in h or h.SeriesInstanceUID != uid
            or h.PatientID != first.PatientID or (patient is not None and h.PatientID != patient)
+           or h.StudyInstanceUID != first.StudyInstanceUID
+           or (expected is not None and h.StudyInstanceUID != expected["study_id"])
+           or (expected is not None and h.StudyDate != expected["date"][:10].replace("-", ""))
            or (h.Rows, h.Columns) != (first.Rows, first.Columns)
            or not np.allclose(h.PixelSpacing, first.PixelSpacing, atol=1e-4)
            or not np.allclose(h.ImageOrientationPatient, first.ImageOrientationPatient, atol=1e-4)
@@ -65,7 +70,7 @@ def prepare_earlier(image):
 
 
 def lung_mask(hu):
-    # Keep interior air components, then close small gaps and fill enclosed tissue.
+    # Keep interior air components and fill small holes without filling the mediastinum.
     candidate = hu < -400
     labels, _ = ndimage.label(candidate)
     external = np.unique(np.concatenate([labels[:, 0, :].ravel(), labels[:, -1, :].ravel(),
@@ -75,8 +80,24 @@ def lung_mask(hu):
     counts[0] = 0
     largest = np.argsort(counts)[-2:]
     mask = np.isin(labels, largest[counts[largest] >= max(20, hu.size * 0.003)])
+    if mask.sum() < hu.size * 0.01:
+        # A single connection to the exterior can merge an entire lung with
+        # background in 3D. First remove boundary-connected air per axial slice.
+        enclosed = np.zeros_like(candidate)
+        for index, plane in enumerate(candidate):
+            air, _ = ndimage.label(plane)
+            border = np.unique(np.concatenate((air[0], air[-1], air[:, 0], air[:, -1])))
+            enclosed[index] = plane & ~np.isin(air, border)
+        structures, _ = ndimage.label(enclosed)
+        sizes = np.bincount(structures.ravel())
+        sizes[0] = 0
+        largest = np.argsort(sizes)[-2:]
+        mask = np.isin(structures, largest[sizes[largest] >= max(20, hu.size * 0.003)])
     for index, plane in enumerate(mask):
-        mask[index] = ndimage.binary_fill_holes(ndimage.binary_closing(plane, iterations=2))
+        closed = ndimage.binary_closing(plane, iterations=1)
+        holes, _ = ndimage.label(ndimage.binary_fill_holes(closed) & ~closed)
+        sizes = np.bincount(holes.ravel())
+        mask[index] = closed | ((holes != 0) & (sizes[holes] <= 64))
     if mask.sum() < hu.size * 0.01:
         raise ValueError("Insufficient input lung mask")
     return mask
@@ -124,26 +145,31 @@ def write_qc(path, earlier, later, mask):
             ax = axes[row, axis]
             ax.imshow(np.take(volume, center[axis], axis=axis), cmap="gray",
                       vmin=-1000, vmax=200, origin="lower")
+            ax.contour(np.take(mask, center[axis], axis=axis), levels=[0.5],
+                       colors="cyan", linewidths=0.5)
             ax.set_title(f"{name} · {label}")
             ax.axis("off")
     fig.savefig(path, dpi=120)
     plt.close(fig)
 
 
-def process():
-    pairs = json.loads(PLAN.read_text(encoding="utf-8"))
+def process(manifest=PLAN, output=PROCESSED):
+    pairs = json.loads(manifest.read_text(encoding="utf-8"))
     validate(pairs)
+    destination = ROOT / "processed"
+    if output.resolve() != PROCESSED.resolve():
+        destination /= output.stem
     for pair in pairs:
         try:
             scans = []
             for entry in pair["scans"]:
                 uid = entry["series_id"]
-                scans.append(load_series(ROOT / "raw" / uid, uid, pair["patient_id"]))
+                scans.append(load_series(ROOT / "raw" / uid, uid, pair["patient_id"], expected=entry))
             fixed = prepare_earlier(scans[0])
             fields = volume_fields(fixed)
             mask = lung_mask(fields["hu"])
             later, covered, transform = align(fixed, scans[1], mask)
-            path = ROOT / "processed" / (pair["scans"][0]["series_id"] + ".npz")
+            path = destination / (pair["scans"][0]["series_id"] + ".npz")
             path.parent.mkdir(parents=True, exist_ok=True)
             sitk.WriteTransform(transform, str(path.with_suffix(".h5")))
             write_qc(path.with_suffix(".png"), fields["hu"], later, mask)
@@ -155,7 +181,7 @@ def process():
                         qc_image=path.with_suffix(".png").as_posix())
         except (RuntimeError, ValueError, OSError, AttributeError) as error:
             pair.update(preprocessing_status="failed", error=str(error))
-    save(PROCESSED, pairs)
+    save(output, pairs)
     print(f"{sum(p['preprocessing_status'] == 'ready' for p in pairs)}/{len(pairs)} pairs ready")
     if any(p["preprocessing_status"] != "ready" for p in pairs):
         raise SystemExit(1)
@@ -170,10 +196,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dicom", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--manifest", type=Path, default=PLAN)
+    parser.add_argument("--qc-manifest", type=Path, default=PROCESSED)
     args = parser.parse_args()
     if args.dicom and args.output:
         input_only(args.dicom, args.output)
     elif args.dicom or args.output:
         parser.error("--dicom and --output must be used together")
     else:
-        process()
+        process(args.manifest, args.qc_manifest)

@@ -50,6 +50,7 @@ def load_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = ResidualUNet(checkpoint["width"])
     model.load_state_dict(checkpoint["state"])
+    model.patch = checkpoint.get("patch", 48)
     return model.to(device).eval()
 
 
@@ -78,6 +79,7 @@ def forecast(model, hu, patch, device):
 
 
 def infer(source, output, checkpoint, mock, device):
+    started = time.perf_counter()
     with np.load(source, allow_pickle=False) as case:
         fields = {key: case[key] for key in ("hu", "spacing_xyz", "origin_xyz", "direction_xyz")}
     hu = fields["hu"]
@@ -87,11 +89,18 @@ def infer(source, output, checkpoint, mock, device):
             or fields["direction_xyz"].shape != (3, 3)
             or not np.allclose(fields["direction_xyz"].T @ fields["direction_xyz"], np.eye(3), atol=1e-4)):
         raise ValueError("Invalid input array or physical geometry")
-    started = time.perf_counter()
-    fields["hu"] = (hu.clip(LOW, HIGH) if mock else
-                    forecast(load_model(checkpoint, device), hu, 48, device)).astype(np.float32)
+    if mock:
+        fields["hu"] = hu.clip(LOW, HIGH).astype(np.float32)
+    else:
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        model = load_model(checkpoint, device)
+        fields["hu"] = forecast(model, hu, model.patch, device)
     np.savez_compressed(output, **fields)
     print(f"{'mock' if mock else 'model'} inference and write: {time.perf_counter() - started:.2f}s")
+    if not mock and device.type == "cuda":
+        print(f"CUDA peak allocated/reserved MiB: {torch.cuda.max_memory_allocated(device) / 2**20:.1f}"
+              f" / {torch.cuda.max_memory_reserved(device) / 2**20:.1f}")
 
 
 def configure(seed, device):

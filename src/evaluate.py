@@ -1,6 +1,7 @@
 """Evaluate matched full volumes on the fixed held-out patient split."""
 import argparse
 from pathlib import Path
+import time
 
 import matplotlib
 matplotlib.use("Agg")
@@ -14,20 +15,29 @@ from .preprocess import HIGH, LOW, PROCESSED
 from .train import cases
 
 
-def visual(path, arrays, lung):
+def visual(path, earlier, target, baseline, prediction, lung, covered):
     midpoint = int(np.argmax(lung.sum(axis=(1, 2))))
-    fig, axes = plt.subplots(1, 4, figsize=(13, 4), layout="constrained")
-    for ax, volume, title in zip(axes, arrays, ("Earlier CT", "Later CT (aligned)", "Copy baseline", "Model")):
+    fig, axes = plt.subplots(2, 3, figsize=(12, 8), layout="constrained")
+    for ax, volume, title in zip(axes.flat, (earlier, target, baseline, prediction),
+                                 ("Earlier CT", "Later CT (aligned)", "Copy baseline", "Model")):
         ax.imshow(volume[midpoint], cmap="gray", vmin=-1000, vmax=200, origin="lower")
         ax.set_title(title)
         ax.axis("off")
+    for ax, estimate, title in zip(axes.flat[4:], (baseline, prediction),
+                                   ("Copy absolute error", "Model absolute error")):
+        error = np.ma.masked_where(~covered[midpoint], np.abs(estimate[midpoint] - target[midpoint]))
+        image = ax.imshow(error, cmap="magma", vmin=0, vmax=300, origin="lower")
+        ax.contour(lung[midpoint], levels=[0.5], colors="cyan", linewidths=0.5)
+        ax.set_title(title)
+        ax.axis("off")
+    fig.colorbar(image, ax=list(axes.flat[4:]), label="Absolute error (HU)", shrink=0.7, extend="max")
     fig.savefig(path, dpi=140)
     plt.close(fig)
 
 
 def evaluate(manifest, checkpoint, output, patch, device):
     output.mkdir(parents=True, exist_ok=True)
-    model = load_model(checkpoint, device)
+    model = load_model(checkpoint, device) if checkpoint else None
     rows = []
     for index, case in enumerate(cases(manifest, "test")):
         with np.load(case["path"], allow_pickle=False) as data:
@@ -35,15 +45,29 @@ def evaluate(manifest, checkpoint, output, patch, device):
             target = data["later"].clip(LOW, HIGH)
             mask = data["lung"] & data["covered"]
             baseline = earlier.clip(LOW, HIGH)
-            prediction = forecast(model, earlier, patch, device)
-            if not mask.any() or not np.isfinite(prediction).all():
-                raise ValueError("Invalid evaluation mask or forecast")
+            if not mask.any():
+                raise ValueError("Empty evaluation mask")
             row = {"patient_id": case["patient_id"], "masked_voxels": int(mask.sum())}
-            for name, estimate in (("baseline", baseline), ("model", prediction)):
+            estimates = {"baseline": baseline}
+            if model is not None:
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                started = time.perf_counter()
+                prediction = forecast(model, earlier, patch or model.patch, device)
+                row["forecast_seconds"] = time.perf_counter() - started
+                row["shape_zyx"] = list(earlier.shape)
+                if not np.isfinite(prediction).all():
+                    raise ValueError("Invalid forecast")
+                if device.type == "cuda":
+                    row["peak_allocated_mib"] = torch.cuda.max_memory_allocated(device) / 2**20
+                    row["peak_reserved_mib"] = torch.cuda.max_memory_reserved(device) / 2**20
+                estimates["model"] = prediction
+                visual(output / f"comparison-{index + 1:02}.png", earlier, target, baseline,
+                       prediction, mask, data["covered"])
+            for name, estimate in estimates.items():
                 error = np.abs(estimate - target)
                 row[f"{name}_lung_mae_hu"] = float(error[mask].mean())
                 row[f"{name}_overlap_mae_hu"] = float(error[data["covered"]].mean())
-            visual(output / f"comparison-{index + 1:02}.png", (earlier, target, baseline, prediction), mask)
             rows.append(row)
     macro = {key: float(np.mean([row[key] for row in rows]))
              for key in rows[0] if key.endswith("_mae_hu")}
@@ -55,8 +79,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=PROCESSED)
     parser.add_argument("--checkpoint", type=Path, default=Path("models/pilot.pt"))
+    parser.add_argument("--baseline-only", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("reports/pilot"))
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--patch", type=int, default=48)
+    parser.add_argument("--patch", type=int)
     args = parser.parse_args()
-    evaluate(args.manifest, args.checkpoint, args.output, args.patch, torch.device(args.device))
+    evaluate(args.manifest, None if args.baseline_only else args.checkpoint,
+             args.output, args.patch, torch.device(args.device))

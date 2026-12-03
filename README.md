@@ -29,6 +29,7 @@ The RTX 3060 Ti has 8192 MiB VRAM. The NVIDIA 610.88 driver supports the CUDA 12
 # Review the estimated size printed above before running the downloader.
 .\.venv\Scripts\python.exe -m src.data download --approve
 .\.venv\Scripts\python.exe -m src.preprocess
+.\.venv\Scripts\python.exe -m src.evaluate --baseline-only --output reports/pilot-baseline
 .\.venv\Scripts\python.exe -m src.train --config configs/pilot.json
 .\.venv\Scripts\python.exe -m src.evaluate
 ~~~
@@ -40,3 +41,18 @@ The earlier CT defines geometry, model features and the lung mask. Rigid registr
 See [data](data/README.md) and the [inference contract](reports/contract.md).
 
 The [environment report](reports/environment.md) records the installed dependency versions and verification results.
+
+To extend the pilot, freeze a separate manifest and review the additional byte estimate before downloading:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m src.data plan --patients 12 --seed 42 --extend-from data/manifests/pilot.json --manifest data/manifests/expanded.json
+.\.venv\Scripts\python.exe -m src.data download --approve --manifest data/manifests/expanded.json
+.\.venv\Scripts\python.exe -m src.preprocess --manifest data/manifests/expanded.json --qc-manifest data/manifests/expanded-processed.json
+.\.venv\Scripts\python.exe -m src.evaluate --manifest data/manifests/expanded-processed.json --baseline-only --output reports/expanded-baseline
+.\.venv\Scripts\python.exe -m src.train --config configs/pilot.json --manifest data/manifests/expanded-processed.json --checkpoint models/expanded.pt
+.\.venv\Scripts\python.exe -m src.evaluate --manifest data/manifests/expanded-processed.json --checkpoint models/expanded.pt --output reports/expanded
+~~~
+
+Inspect the manifest and overlays before the baseline or training. Preprocessing writes all QC outcomes and exits nonzero if any pair fails. Training and evaluation read only ready patients from their designated split. The checkpoint is selected using fixed validation patches. The adjacent JSON records the configuration, manifest hash, validation history and CUDA training memory. The evaluation report records patient-level MAE and full-volume inference time and memory. Its comparison figures show absolute error on the same matched slice, with a cyan outline indicating the evaluation lung mask.
+
+See the [real CT results](reports/pilot-results.md) for QC counts, the comparison with copying T0, and standalone inference timings.
