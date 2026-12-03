@@ -24,6 +24,7 @@
 !/backend/requirements.txt
 !/backend/app/
 !/backend/app/*.py
+!/backend/app/*.json
 !/backend/scripts/
 !/backend/scripts/*.py
 !/backend/tests/

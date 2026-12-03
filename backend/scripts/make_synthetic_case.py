@@ -56,10 +56,15 @@ def main():
     _, y, x = np.indices(SHAPE, dtype=np.float32)
     inside = ((x - SHAPE[2] / 2) / 58) ** 2 + ((y - SHAPE[1] / 2) / 44) ** 2 <= 1
     lung = (earlier < -500) & inside
+    # Mimic a follow-up whose field of view misses the top slices: no data there.
+    covered = np.ones(SHAPE, dtype=bool)
+    covered[-10:] = False
+    actual[~covered] = -1000
     geometry = dict(spacing_xyz=SPACING, origin_xyz=ORIGIN, direction_xyz=DIRECTION)
     write_npz(folder / "earlier.npz", make_volume(earlier, **geometry))
     write_npz(folder / "actual.npz", make_volume(actual, **geometry))
     write_npz(folder / "lung.npz", make_volume(lung, **geometry), key="mask")
+    write_npz(folder / "covered.npz", make_volume(covered, **geometry), key="mask")
     manifest = {
         "contract_version": 1,
         "label": "SYNTHETIC phantom (test data)",
@@ -70,7 +75,8 @@ def main():
             "earlier": {"file": "earlier.npz", "key": "hu"},
             "actual": {"file": "actual.npz", "key": "hu"},
         },
-        "masks": {"lung": {"file": "lung.npz", "key": "mask"}},
+        "masks": {"lung": {"file": "lung.npz", "key": "mask"},
+                  "covered": {"file": "covered.npz", "key": "mask"}},
         "measured_metrics": None,
     }
     if not args.no_crop_fixture:

@@ -27,6 +27,14 @@ Ownership: Kai owns `src/`, `tests/`, `configs/`, `reports/`, `data/`, `models/`
   values. The results panel only shows metrics imported from Kai's `metrics.json`, model vs. copy
   baseline, for the case and the held-out cohort, with source and checkpoint.
 - **Vertical slice on synthetic data**: backend → frontend → viewer, tested in the browser.
+- **Held-out results panel** (added Dec 3, second pass): always shows Kai's 150-patient-expansion table
+  (copy T0 vs 84- and 150-patient checkpoints, 12 patients) quoted from `reports/pilot-results.md`, with
+  a test that pins every number to that report. Imported `metrics.json` values are listed beneath it.
+- **Follow-up field of view**: `actual` is brown-hatched where `covered` = 0 (the synthetic phantom now
+  has a `covered` mask with the top 10 slices missing, to exercise this).
+- **Change vs earlier overlay** (toggle): orange = brighter than earlier, blue = darker; labeled as a
+  visual aid, not a metric. Applies to the prediction/baseline and actual columns.
+- **Keyboard**: ↑/↓ step one slice, PgUp/PgDn five, along the last plane clicked. Loading spinners.
 
 ## What does not work yet / untested
 
@@ -34,10 +42,8 @@ Ownership: Kai owns `src/`, `tests/`, `configs/`, `reports/`, `data/`, `models/`
    with a fake model script (no torch on this Mac). First thing to verify on Kai's PC (Codex task 1).
 2. **No real cases imported yet.** They need Kai's processed NPZs (Kai item 2).
 3. **No 3D view.** Tri-planar only. A plan is in task 4.
-4. The `covered` mask is served but not drawn. Outside the follow-up's field of view, `actual` shows
-   -1000 HU, which looks like air.
-5. No frontend unit tests; the frontend was checked manually in the browser.
-6. Volumes are gzip-compressed on each request. That's fine for a few cases.
+4. No frontend unit tests; the frontend was checked manually in the browser.
+5. Volumes are gzip-compressed on each request. That's fine for a few cases.
 
 ## Setup and run
 
@@ -46,7 +52,7 @@ Ownership: Kai owns `src/`, `tests/`, `configs/`, `reports/`, `data/`, `models/`
 ```bash
 cd backend && python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/make_synthetic_case.py          # writes demo_data/cases/synthetic-phantom
-.venv/bin/python -m pytest -q                            # 6 tests
+.venv/bin/python -m pytest -q                            # 7 tests
 .venv/bin/uvicorn app.main:app --port 8000               # API
 cd ../frontend && npm install && npm run dev             # http://localhost:5173 (proxies /api → :8000)
 ```
@@ -103,6 +109,8 @@ artifact, adapter steps, and every route. Summary:
   table rendered and the synthetic warnings showed. That test case was then deleted.
 - Single-process mode (`uvicorn` serving `frontend/dist` and `/api`) checked with curl.
 
+See [DEMO.md](DEMO.md) for the five-minute demo script.
+
 ## Files
 
 ```
@@ -110,6 +118,7 @@ backend/app/config.py          env settings
 backend/app/volumes.py         NPZ loading, geometry validation, crop offset, int16 encoding
 backend/app/cases.py           case store (case.json), volume kinds, live vs precomputed prediction
 backend/app/model_adapter.py   ONLY model-specific code (Kai's CLI wrapper)
+backend/app/reported_results.json  Kai's held-out table, quoted from reports/pilot-results.md
 backend/app/main.py            FastAPI routes, error format, static frontend
 backend/scripts/make_synthetic_case.py   synthetic phantom + labeled crop fixture
 backend/scripts/import_case.py           import Kai's processed case, forecast, metrics
@@ -135,13 +144,11 @@ this branch (see `git log origin/main..`). It has not been pushed or merged yet.
 2. **Import 2–3 real held-out cases** with `import_case.py` (from Kai's cohort150 test split). Check the
    orientation against Kai's QC PNGs: anterior up in axial, superior up in coronal and sagittal, and
    patient left on screen right.
-3. **Draw the `covered` mask**: dim or hatch `actual` where `covered` is 0, so the missing field of view
-   doesn't look like air. Use the same approach as the crop hatching in `SlicePanel.tsx`.
+3. ~~Draw the `covered` mask~~ (done).
 4. **3D view (only if 1–3 are done):** lung surface with `src.mesh` logic (marching cubes on
    `lung_mask`), served as PLY or JSON from a new route and shown with three.js. Earlier vs predicted
    surfaces side by side. Keep it optional and behind a tab.
-5. Demo polish: a "change vs earlier" overlay (|predicted − earlier| heat map, labeled as a visual aid,
-   not a metric), keyboard slice stepping, loading spinners, preloading the next case.
+5. Demo polish: ~~change overlay, keyboard stepping, spinners~~ (done); preloading the next case.
 6. Add a frontend smoke test (Playwright: load the synthetic case, assert the SYNTHETIC banner and the
    "Model unavailable" message).
 7. Docs cleanup; add a short README section that links here (coordinate with Kai, since README is his).

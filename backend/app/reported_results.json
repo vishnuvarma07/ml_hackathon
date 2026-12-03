@@ -1,0 +1,19 @@
+{
+  "_comment": "Transcribed verbatim from Kai's committed report. Do not edit numbers here; tests/test_api.py checks each value against reports/pilot-results.md.",
+  "source": "reports/pilot-results.md",
+  "section": "150-patient expansion",
+  "measured_by": "Kai (src.evaluate on the RTX 3060 Ti)",
+  "cohort": "12 QC-passing held-out patients absent from the earlier 84-patient cohort",
+  "patients": 12,
+  "columns": ["Lung MAE (HU)", "Full-overlap MAE (HU)", "Mean surface distance (mm)"],
+  "rows": [
+    {"method": "Copy earlier scan (baseline)", "kind": "baseline", "values": ["86.61", "91.11", "2.084"]},
+    {"method": "84-patient checkpoint", "kind": "model", "values": ["75.78", "81.44", "2.098"]},
+    {"method": "150-patient checkpoint", "kind": "model", "values": ["74.30", "80.21", "2.079"]}
+  ],
+  "notes": [
+    "The new checkpoint had lower lung MAE than copy T0 on all 12 patients",
+    "The new mean surface distance was effectively tied with copying T0",
+    "They do not establish better lung boundary accuracy, lesion preservation, or clinical usefulness."
+  ]
+}

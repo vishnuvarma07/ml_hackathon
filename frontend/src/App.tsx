@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiError, api, type CaseDetail, type CaseSummary, type Health, type LoadedVolume, type MetricBlock,
-  type MeasuredMetrics, type VolumeKind,
+  type MeasuredMetrics, type Results, type VolumeKind,
 } from "./api";
 import type { Cursor, Shape } from "./geometry";
 import { type Column, Viewer, provenanceBadge } from "./Viewer";
@@ -22,11 +22,14 @@ export default function App() {
   const [middle, setMiddle] = useState<"predicted" | "baseline">("predicted");
   const [predicting, setPredicting] = useState(false);
   const [predictError, setPredictError] = useState<string | null>(null);
+  const [results, setResults] = useState<Results | null>(null);
+  const [resultsError, setResultsError] = useState<string | null>(null);
 
   const refreshHealth = useCallback(() => api.health().then(setHealth).catch((e) => setFatal(message(e))), []);
 
   useEffect(() => {
     refreshHealth();
+    api.results().then(setResults).catch((e) => setResultsError(message(e)));
     api.cases()
       .then(({ cases }) => {
         setCases(cases);
@@ -53,7 +56,7 @@ export default function App() {
       .then((d) => {
         setDetail(d);
         setErrors(d.volume_errors);
-        for (const kind of ["earlier", "actual", "predicted", "lung"] as VolumeKind[]) {
+        for (const kind of ["earlier", "actual", "predicted", "lung", "covered"] as VolumeKind[]) {
           if (d.volumes[kind]) load(caseId, kind);
         }
       })
@@ -90,19 +93,20 @@ export default function App() {
   );
 
   const statusFor = (kind: VolumeKind, fallback: string) =>
-    errors[kind] ? <span className="error">{errors[kind]}</span> : detail?.volumes[kind] ? "Loading…" : fallback;
+    errors[kind] ? <span className="error">{errors[kind]}</span>
+      : detail?.volumes[kind] ? <><span className="spinner" />Loading…</> : fallback;
 
   const model = health?.model;
   const predictedMeta = detail?.volumes.predicted;
   const middleColumn: Column = middle === "baseline"
     ? {
-      key: "baseline", title: "Copy-earlier baseline", volume: volumes.baseline ?? null,
+      key: "baseline", title: "Copy-earlier baseline", volume: volumes.baseline ?? null, diffable: true,
       badge: provenanceBadge({ source: "copy_baseline" }), status: statusFor("baseline", "Loading…"),
     }
     : {
-      key: "predicted", title: "Predicted follow-up", volume: volumes.predicted ?? null,
+      key: "predicted", title: "Predicted follow-up", volume: volumes.predicted ?? null, diffable: true,
       badge: predictedMeta ? provenanceBadge(predictedMeta.provenance, detail?.synthetic) : { text: "No prediction yet", tone: "muted" },
-      status: predicting ? "Running model…" : statusFor("predicted",
+      status: predicting ? <><span className="spinner" />Running model…</> : statusFor("predicted",
         model?.available ? "No prediction yet. Press “Run model”." : "Model unavailable — no prediction to show."),
     };
 
@@ -142,11 +146,13 @@ export default function App() {
           {predicting ? "Running model…" : "Run model"}
         </button>
         <span className={`model-status ${model?.available ? "ok" : "off"}`}>
-          {model == null ? "Checking model…"
+          {model == null ? (fatal ? "Model status unknown (backend unreachable)" : "Checking model…")
             : model.available ? `Model connected · ${model.checkpoint} on ${model.device}`
             : `Model unavailable: ${model.reason}`}
         </span>
       </section>
+
+      <ResultsPanel results={results} error={resultsError} />
 
       {predictError && <div className="banner error">{predictError}</div>}
       {!cases.length && !fatal && (
@@ -164,6 +170,7 @@ export default function App() {
           shape={shape}
           spacing={reference.spacing_xyz_mm}
           mask={volumes.lung ?? null}
+          diffReference={volumes.earlier ?? null}
           initialCursor={initialCursor}
           columns={[
             {
@@ -172,8 +179,10 @@ export default function App() {
             },
             middleColumn,
             {
-              key: "actual", title: "Actual follow-up", volume: volumes.actual ?? null,
-              badge: { text: "Rigidly aligned to earlier grid", tone: "muted" },
+              key: "actual", title: "Actual follow-up", volume: volumes.actual ?? null, diffable: true,
+              fov: volumes.covered ?? null,
+              badge: { text: volumes.covered ? "Rigidly aligned to earlier grid · hatched = outside its field of view"
+                : "Rigidly aligned to earlier grid", tone: "muted" },
               status: statusFor("actual", "No follow-up scan for this case"),
             },
           ]}
@@ -182,8 +191,46 @@ export default function App() {
         caseId && !fatal && <div className="banner">{detail ? "This case has no valid earlier scan." : "Loading case…"}</div>
       )}
 
+      {detail?.description && <p className="muted">{detail.description}</p>}
       {detail && <MetricsPanel metrics={detail.measured_metrics} synthetic={detail.synthetic} />}
     </div>
+  );
+}
+
+function ResultsPanel({ results, error }: { results: Results | null; error: string | null }) {
+  if (error) return <div className="banner error">Could not load held-out results: {error}</div>;
+  if (!results) return null;
+  const r = results.reported;
+  const lung = (row: { values: string[] }) => Number(row.values[0]);
+  const best = Math.min(...r.rows.filter((row) => row.kind === "model").map(lung));
+  return (
+    <section className="results">
+      <h2>Held-out results · {r.cohort} <span className="muted">· lower is better</span></h2>
+      {!r.verified_against_report && (
+        <div className="banner warn">These numbers could not be matched to {r.source}. Do not present them.</div>
+      )}
+      <table>
+        <thead><tr><th>Method (same {r.patients} patients)</th>{r.columns.map((c) => <th key={c}>{c}</th>)}</tr></thead>
+        <tbody>
+          {r.rows.map((row) => (
+            <tr key={row.method} className={row.kind === "baseline" ? "baseline" : lung(row) === best ? "best" : ""}>
+              <td>{row.method}</td>{row.values.map((v, i) => <td key={i}>{v}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <ul>
+        {r.notes.map((n) => <li key={n}>{n.endsWith(".") ? n : `${n}.`}</li>)}
+        <li>Measured by {r.measured_by}; quoted from <code>{r.source}</code> ({r.section}). This app computes no
+          metrics.</li>
+        {results.imported && (
+          <li>Imported metrics file <code>{results.imported.source}</code>
+            {results.imported.checkpoint ? ` (${results.imported.checkpoint})` : ""}: lung MAE copy{" "}
+            {results.imported.baseline_lung_mae_hu?.toFixed(2) ?? "—"} / model{" "}
+            {results.imported.model_lung_mae_hu?.toFixed(2) ?? "—"} HU over {results.imported.patients ?? "?"} patients.</li>
+        )}
+      </ul>
+    </section>
   );
 }
 
@@ -191,8 +238,8 @@ function MetricsPanel({ metrics, synthetic }: { metrics: MeasuredMetrics; synthe
   if (!metrics) {
     return (
       <section className="metrics">
-        <h2>Measured results</h2>
-        <p className="muted">No measured metrics for this case. Metrics appear only when Kai's evaluation results
+        <h2>This case</h2>
+        <p className="muted">No per-case metrics for this case. Metrics appear only when Kai's evaluation results
           have been imported. This app does not compute them.</p>
       </section>
     );

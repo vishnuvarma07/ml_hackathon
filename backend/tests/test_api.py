@@ -103,3 +103,16 @@ def test_misaligned_crop_is_rejected(tmp_path):
     shifted = make_volume(np.zeros((2, 2, 2)), (2, 2, 2), (-9.0, -20.0, -30.0), np.eye(3))
     with pytest.raises(VolumeError, match="not on a voxel"):
         offset_on(reference, shifted, "predicted")
+
+
+def test_reported_results_match_kais_report(tmp_path):
+    """Every number the results panel shows must appear verbatim in reports/pilot-results.md."""
+    from app.config import REPO_ROOT
+    body = build(tmp_path).get("/api/results").json()
+    reported = body["reported"]
+    text = (REPO_ROOT / reported["source"]).read_text(encoding="utf-8")
+    for row in reported["rows"]:
+        for value in row["values"]:
+            assert value in text, value
+    assert reported["verified_against_report"] is True
+    assert body["imported"] is None

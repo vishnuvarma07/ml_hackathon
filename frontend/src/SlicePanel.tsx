@@ -6,6 +6,8 @@ type Props = {
   plane: Plane;
   volume: LoadedVolume | null;
   mask: LoadedVolume | null; // optional outline overlay (e.g. lung)
+  fov?: LoadedVolume | null; // where 0, this scan has no data (outside the follow-up's field of view)
+  diffAgainst?: LoadedVolume | null; // when set, tint |this − diffAgainst| (visual aid only)
   shape: Shape; // reference grid
   spacing: [number, number, number];
   cursor: Cursor;
@@ -13,8 +15,13 @@ type Props = {
   onCursor: (cursor: Cursor) => void;
 };
 
+/** Change-overlay thresholds in HU: below DIFF_MIN no tint, full tint at DIFF_FULL. */
+export const DIFF_MIN = 100;
+export const DIFF_FULL = 500;
+const clip = (v: number) => Math.max(-1000, Math.min(400, v));
+
 /** One plane of one volume, drawn on the reference grid with a synchronized crosshair. */
-export function SlicePanel({ plane, volume, mask, shape, spacing, cursor, window, onCursor }: Props) {
+export function SlicePanel({ plane, volume, mask, fov, diffAgainst, shape, spacing, cursor, window, onCursor }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const { w, h, mmW, mmH } = planeSize(plane, shape, spacing);
 
@@ -29,13 +36,28 @@ export function SlicePanel({ plane, volume, mask, shape, spacing, cursor, window
         const [z, y, x] = pixelToRef(plane, col, row, cursor, shape);
         const value = volume ? sample(volume, z, y, x) : NaN;
         const i = (row * w + col) * 4;
+        const noData = fov != null && !(sample(fov, z, y, x) > 0);
         if (Number.isNaN(value)) {
-          // Outside this volume (e.g. a 3D crop): hatched, never black like air.
+          // Outside this volume (e.g. a 3D crop): purple hatching, never black like air.
           const stripe = (col + row) % 8 < 4 ? 34 : 22;
           image.data[i] = stripe; image.data[i + 1] = stripe - 6; image.data[i + 2] = stripe + 14;
+        } else if (noData) {
+          // Outside the scan's field of view: brown hatching, so missing data does not read as air.
+          const stripe = (col - row + 1024) % 8 < 4 ? 46 : 28;
+          image.data[i] = stripe; image.data[i + 1] = stripe - 10; image.data[i + 2] = stripe - 20;
         } else {
           const g = Math.max(0, Math.min(255, ((value - low) / window.width) * 255));
-          image.data[i] = image.data[i + 1] = image.data[i + 2] = g;
+          let r = g, gr = g, b = g;
+          if (diffAgainst) {
+            const ref = sample(diffAgainst, z, y, x);
+            const d = clip(value) - clip(ref); // compare in the model's clipped HU range
+            if (!Number.isNaN(ref) && Math.abs(d) >= DIFF_MIN) {
+              const a = Math.min(1, Math.abs(d) / DIFF_FULL) * 0.75;
+              const [tr, tg, tb] = d > 0 ? [255, 120, 30] : [40, 140, 255];
+              r = r * (1 - a) + tr * a; gr = gr * (1 - a) + tg * a; b = b * (1 - a) + tb * a;
+            }
+          }
+          image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b;
         }
         image.data[i + 3] = 255;
         if (mask && sample(mask, z, y, x) > 0) inMask[row * w + col] = 1;
@@ -60,7 +82,7 @@ export function SlicePanel({ plane, volume, mask, shape, spacing, cursor, window
     ctx.moveTo(cx + 0.5, 0); ctx.lineTo(cx + 0.5, h);
     ctx.moveTo(0, cy + 0.5); ctx.lineTo(w, cy + 0.5);
     ctx.stroke();
-  }, [plane, volume, mask, shape, cursor, window, w, h]);
+  }, [plane, volume, mask, fov, diffAgainst, shape, cursor, window, w, h]);
 
   // Alt/Option + wheel scrolls slices along this plane's normal; a plain wheel still scrolls the page.
   const latest = useRef({ cursor, onCursor });

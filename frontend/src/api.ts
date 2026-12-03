@@ -57,6 +57,23 @@ export type ModelStatus = {
 
 export type Health = { status: string; disclaimer: string; cases: number; model: ModelStatus };
 
+export type ReportedResults = {
+  source: string;
+  section: string;
+  measured_by: string;
+  cohort: string;
+  patients: number;
+  columns: string[];
+  rows: { method: string; kind: "baseline" | "model"; values: string[] }[];
+  notes: string[];
+  verified_against_report: boolean;
+};
+
+export type Results = {
+  reported: ReportedResults;
+  imported: ({ source: string; checkpoint: string | null } & MetricBlock) | null;
+};
+
 export type LoadedVolume = { meta: VolumeMeta; data: Int16Array | Uint8Array };
 
 export class ApiError extends Error {
@@ -92,6 +109,7 @@ async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => getJson<Health>("/api/health"),
+  results: () => getJson<Results>("/api/results"),
   cases: () => getJson<{ cases: CaseSummary[] }>("/api/cases"),
   detail: (id: string) => getJson<CaseDetail>(`/api/cases/${encodeURIComponent(id)}`),
   predict: (id: string) =>

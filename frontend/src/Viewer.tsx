@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { LoadedVolume, Provenance } from "./api";
-import { type Cursor, type Plane, type Shape, type WindowName, WINDOWS, clampCursor } from "./geometry";
-import { SlicePanel } from "./SlicePanel";
+import { type Cursor, type Plane, type Shape, type WindowName, WINDOWS, clampCursor, normalAxis } from "./geometry";
+import { DIFF_FULL, DIFF_MIN, SlicePanel } from "./SlicePanel";
 
 export type Column = {
   key: string;
@@ -9,6 +9,8 @@ export type Column = {
   badge?: { text: string; tone: "real" | "warn" | "muted" };
   volume: LoadedVolume | null;
   status?: React.ReactNode; // shown instead of the image when there is no volume
+  fov?: LoadedVolume | null; // hatch where this scan has no data
+  diffable?: boolean; // eligible for the "change vs earlier" overlay
 };
 
 type Props = {
@@ -16,17 +18,39 @@ type Props = {
   shape: Shape;
   spacing: [number, number, number];
   mask: LoadedVolume | null;
+  diffReference: LoadedVolume | null; // the earlier scan
   initialCursor: Cursor;
 };
 
 const PLANES: Plane[] = ["axial", "coronal", "sagittal"];
 
-export function Viewer({ columns, shape, spacing, mask, initialCursor }: Props) {
+export function Viewer({ columns, shape, spacing, mask, diffReference, initialCursor }: Props) {
   const [cursor, setCursor] = useState<Cursor>(initialCursor);
   const [layout, setLayout] = useState<Plane | "all">("all");
   const [windowName, setWindowName] = useState<WindowName>("Lung");
   const [showMask, setShowMask] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
+  const [activePlane, setActivePlane] = useState<Plane>("axial");
   useEffect(() => setCursor(initialCursor), [initialCursor]);
+
+  // Arrow keys / PageUp / PageDown step the slice of the last plane clicked (axial by default).
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName)) return;
+      const step = { ArrowUp: 1, ArrowDown: -1, PageUp: 5, PageDown: -5 }[event.key];
+      if (step == null) return;
+      event.preventDefault();
+      const axis = normalAxis[activePlane];
+      setCursor((c) => {
+        const next = [...c] as Cursor;
+        next[axis] += step;
+        return clampCursor(next, shape);
+      });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activePlane, shape]);
 
   const planes = layout === "all" ? PLANES : [layout];
   const update = (next: Cursor) => setCursor(clampCursor(next, shape));
@@ -64,7 +88,15 @@ export function Viewer({ columns, shape, spacing, mask, initialCursor }: Props) 
             Lung mask outline
           </label>
         )}
-        <div className="hint">Click or drag to move the crosshair · Option/Alt + scroll to change slice</div>
+        {diffReference && (
+          <label className="group" title="Colour shows where a scan differs from the earlier scan. A viewing aid, not a metric.">
+            <input type="checkbox" checked={showDiff} onChange={(e) => setShowDiff(e.target.checked)} />
+            Change vs earlier
+          </label>
+        )}
+        <div className="hint">
+          Click/drag: crosshair · ↑/↓ or PgUp/PgDn: step {activePlane} slice · Option/Alt + scroll: slice
+        </div>
       </div>
       <div className="toolbar sliders">
         {PLANES.map((plane, axis) => (
@@ -83,6 +115,12 @@ export function Viewer({ columns, shape, spacing, mask, initialCursor }: Props) 
         ))}
       </div>
 
+      {showDiff && (
+        <div className="legend">
+          <span className="swatch up" /> brighter than earlier <span className="swatch down" /> darker than earlier
+          · tint from {DIFF_MIN} HU, full at {DIFF_FULL} HU (clipped to [-1000, 400]) · visual aid only, not a metric
+        </div>
+      )}
       <div className="grid" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}>
         {columns.map((column) => (
           <div key={column.key} className="column-head">
@@ -95,12 +133,14 @@ export function Viewer({ columns, shape, spacing, mask, initialCursor }: Props) 
         ))}
         {planes.map((plane) =>
           columns.map((column) => (
-            <div key={`${plane}-${column.key}`} className="cell">
+            <div key={`${plane}-${column.key}`} className="cell" onPointerDown={() => setActivePlane(plane)}>
               {column.volume ? (
                 <SlicePanel
                   plane={plane}
                   volume={column.volume}
                   mask={showMask ? mask : null}
+                  fov={column.fov ?? null}
+                  diffAgainst={showDiff && column.diffable ? diffReference : null}
                   shape={shape}
                   spacing={spacing}
                   cursor={cursor}

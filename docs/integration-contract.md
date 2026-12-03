@@ -23,6 +23,8 @@ prototype. Not for clinical use.
   aligned ("origin is not on a voxel of the reference grid"). The viewer draws areas outside a crop as
   purple hatching, never as air.
 - Limits: at most 30 M voxels; values must be finite.
+- The `covered` mask (1 = inside the follow-up's field of view) is drawn on the **Actual** column:
+  voxels where it is 0 are brown-hatched, so missing data never looks like air.
 
 ## 2. Case directory and manifest
 
@@ -103,6 +105,7 @@ All errors: `{"error": {"code": "...", "message": "..."}}`.
 | `GET /api/cases/{id}/volumes/{kind}` | raw bytes, little-endian, C-order Z/Y/X; `int16` HU or `uint8` mask. Metadata in the `X-Volume-Meta` JSON header |
 | `POST /api/cases/{id}/predict` | `200 {status: "complete", volume: meta}` · `503 model_unavailable` · `500 prediction_failed` · `404 not_found` |
 | `GET /api/metrics` | imported cohort metrics, or `{available: false}` |
+| `GET /api/results` | `{reported, imported}`: `reported` = held-out table quoted from `reports/pilot-results.md` (via `backend/app/reported_results.json`, with `verified_against_report`); `imported` = `demo_data/metrics/cohort.json` or `null` |
 
 `kind` ∈ `earlier`, `predicted`, `actual`, `baseline` (copy-earlier, computed as earlier clipped to
 [-1000, 400]; labeled "not a prediction"), `lung`, `covered`.
@@ -112,3 +115,18 @@ Volume meta: `{shape_zyx, spacing_xyz_mm, origin_xyz_mm, offset_zyx, dtype, unit
 each source differently and never shows synthetic or baseline output as a real prediction.
 
 A real 165×151×151 case is about 7.5 MB per volume as int16 (gzip-compressed in transit).
+
+## 6. Results shown in the app
+
+The app computes no metrics. It shows two things, both produced by Kai:
+
+1. **Held-out table** (always shown): the 150-patient-expansion table in `reports/pilot-results.md`,
+   transcribed into `backend/app/reported_results.json`. `backend/tests/test_api.py` fails if any number
+   there is missing from the report, and the UI shows a warning if the check fails at runtime. When Kai
+   updates the report, update that JSON in the same commit.
+2. **Per-case and imported cohort metrics**: copied by `import_case.py` from `src.evaluate`'s
+   `metrics.json` (`patients[]` rows with `patient_id`, `baseline_*`/`model_*` keys, and a `metrics`
+   macro block).
+
+The "Change vs earlier" overlay tints |scan − earlier| (both clipped to [-1000, 400] HU, from 100 HU) and
+is labeled as a visual aid. It is not a metric.

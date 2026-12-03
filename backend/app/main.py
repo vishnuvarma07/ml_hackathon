@@ -1,5 +1,6 @@
 """LungTwin demo API. Run: uvicorn app.main:app --port 8000 (from backend/)."""
 import json
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -93,6 +94,19 @@ def create_app(settings=None) -> FastAPI:
         if not path.is_file():
             return {"available": False, "message": "No measured cohort metrics have been imported."}
         return {"available": True, **json.loads(path.read_text(encoding="utf-8"))}
+
+    @app.get("/api/results")
+    def reported_results():
+        """Held-out results Kai measured, as written in his committed report (never computed here)."""
+        reported = json.loads((Path(__file__).parent / "reported_results.json").read_text(encoding="utf-8"))
+        reported.pop("_comment", None)
+        report = REPO_ROOT / reported["source"]
+        text = report.read_text(encoding="utf-8") if report.is_file() else ""
+        values = [v for row in reported["rows"] for v in row["values"]] + reported["notes"]
+        reported["verified_against_report"] = bool(text) and all(v in text for v in values)
+        imported = settings.data_dir / "metrics" / "cohort.json"
+        return {"reported": reported,
+                "imported": json.loads(imported.read_text(encoding="utf-8")) if imported.is_file() else None}
 
     # Single-process demo: serve the built frontend (npm run build) if present.
     dist = REPO_ROOT / "frontend" / "dist"
