@@ -1,19 +1,72 @@
 {
-  "_comment": "Transcribed verbatim from Kai's committed report. Do not edit numbers here; tests/test_api.py checks each value against reports/pilot-results.md.",
-  "source": "reports/pilot-results.md",
-  "section": "150-patient expansion",
-  "measured_by": "Kai (src.evaluate on the RTX 3060 Ti)",
-  "cohort": "12 QC-passing held-out patients absent from the earlier 84-patient cohort",
-  "patients": 12,
-  "columns": ["Lung MAE (HU)", "Full-overlap MAE (HU)", "Mean surface distance (mm)"],
+  "_comment": "Quoted from Kai's committed results. Every string in rows[].count/copy/model/other and notes must appear verbatim in the source file; backend/tests/test_api.py and /api/results check this. Do not compute or round numbers here.",
+  "source": "docs/ML-EXPERIMENT-STATUS.md",
+  "measured_by": "Kai (held-out evaluation on the RTX 3060 Ti)",
+  "model": "cohort150 (annual full-volume checkpoint used by this app)",
+  "columns": {
+    "count": "Test count",
+    "copy": "Copy-forward",
+    "model": "cohort150 forecast",
+    "other": "Other reference"
+  },
   "rows": [
-    {"method": "Copy earlier scan (baseline)", "kind": "baseline", "values": ["86.61", "91.11", "2.084"]},
-    {"method": "84-patient checkpoint", "kind": "model", "values": ["75.78", "81.44", "2.098"]},
-    {"method": "150-patient checkpoint", "kind": "model", "values": ["74.30", "80.21", "2.079"]}
+    {
+      "endpoint": "Whole-lung annual CT error",
+      "metric": "lung MAE",
+      "count": "177 patients",
+      "copy": "131.54 HU",
+      "model": "115.19 HU",
+      "other": "",
+      "outcome": "better",
+      "detail": "Cohort150 had lower error in 176 patients"
+    },
+    {
+      "endpoint": "Lung surface",
+      "metric": "mean surface distance",
+      "count": "176 comparable patients",
+      "copy": "2.887 mm",
+      "model": "2.920 mm",
+      "other": "",
+      "outcome": "not better",
+      "detail": "It missed the surface target"
+    },
+    {
+      "endpoint": "Existing nodule regions",
+      "metric": "regional HU error",
+      "count": "89 patients",
+      "copy": "125.06 HU",
+      "model": "126.49 HU",
+      "other": "120.55 HU",
+      "other_label": "separate 1 mm nodule-patch research model, not in this app",
+      "outcome": "not better",
+      "detail": "independent confirmation cohort"
+    },
+    {
+      "endpoint": "Nodule growth",
+      "metric": "size-change error",
+      "count": "56 measurable comparisons",
+      "copy": "1.375 mm",
+      "copy_label": "zero growth",
+      "model": "",
+      "other": "1.327 mm",
+      "other_label": "1 mm nodule-patch research model",
+      "outcome": "inconclusive",
+      "detail": "The paired interval included zero"
+    },
+    {
+      "endpoint": "New lesion visibility",
+      "metric": "labeled new lesions found by a detector",
+      "count": "69 labeled points",
+      "copy": "2 of 69",
+      "model": "2 of 69",
+      "other": "53 of 69",
+      "other_label": "actual follow-up scan",
+      "outcome": "limitation",
+      "detail": "matched 2 of 69 labeled points for both cohort150 and copy-forward"
+    }
   ],
   "notes": [
-    "The new checkpoint had lower lung MAE than copy T0 on all 12 patients",
-    "The new mean surface distance was effectively tied with copying T0",
-    "They do not establish better lung boundary accuracy, lesion preservation, or clinical usefulness."
+    "Lung surface metrics use automatic masks on an aligned 2 mm grid",
+    "Size changes and new lesions should be presented as evaluation outcomes with their denominators"
   ]
 }

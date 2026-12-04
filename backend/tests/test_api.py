@@ -106,13 +106,59 @@ def test_misaligned_crop_is_rejected(tmp_path):
 
 
 def test_reported_results_match_kais_report(tmp_path):
-    """Every number the results panel shows must appear verbatim in reports/pilot-results.md."""
+    """Every number the results panel shows must appear verbatim in Kai's results file."""
     from app.config import REPO_ROOT
     body = build(tmp_path).get("/api/results").json()
     reported = body["reported"]
     text = (REPO_ROOT / reported["source"]).read_text(encoding="utf-8")
     for row in reported["rows"]:
-        for value in row["values"]:
-            assert value in text, value
+        for key in ("count", "copy", "model", "other", "detail"):
+            if row.get(key):
+                assert row[key] in text, row[key]
+    for note in reported["notes"]:
+        assert note in text, note
     assert reported["verified_against_report"] is True
     assert body["imported"] is None
+
+
+def _tiny_ply(path: Path):
+    header = ("ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\n"
+              "property float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n")
+    faces = np.zeros(1, dtype=[("count", "u1"), ("indices", "<i4", (3,))])
+    faces["count"], faces["indices"] = 3, [0, 1, 2]
+    path.write_bytes(header.encode() + np.eye(3, dtype="<f4").tobytes() + faces.tobytes())
+
+
+def test_demo_package_import_and_meshes(tmp_path):
+    import subprocess
+    package = tmp_path / "pkg"
+    package.mkdir()
+    rng = np.random.default_rng(1)
+    geometry = dict(spacing_xyz=np.array([2.0, 2, 2]), origin_xyz=np.zeros(3), direction_xyz=np.eye(3))
+    for name in ("earlier", "forecast", "actual"):
+        np.savez(package / f"{name}.npz", hu=rng.uniform(-1000, 400, SHAPE).astype(np.float32), **geometry)
+        _tiny_ply(package / f"{name}.ply")
+    np.savez(package / "coverage.npz", covered=np.ones(SHAPE, bool), lung=np.ones(SHAPE, bool), **geometry)
+    (package / "metrics.json").write_text(json.dumps(
+        {"checkpoint_sha256": "abc", "copy_lung_mae_hu": 130.0, "forecast_lung_mae_hu": 110.0}))
+    data = tmp_path / "data"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "import_demo_package.py"
+    env = {**__import__("os").environ, "LUNGTWIN_DATA_DIR": str(data)}
+    subprocess.run([sys.executable, str(script), "--package", str(package), "--case-id", "typical",
+                    "--label", "Typical"], check=True, env=env, capture_output=True)
+
+    client = build(tmp_path)   # same data dir; adds synthetic case c1 next to the imported one
+    detail = client.get("/api/cases/typical").json()
+    assert detail["synthetic"] is False
+    assert set(detail["meshes"]) == {"earlier", "predicted", "actual"}
+    assert detail["volumes"]["predicted"]["provenance"]["source"] == "precomputed"
+    assert detail["measured_metrics"]["case"]["model_lung_mae_hu"] == 110.0
+    response = client.get("/api/cases/typical/meshes/predicted")
+    assert response.status_code == 200 and response.content.startswith(b"ply\n")
+    assert json.loads(response.headers["x-mesh-meta"])["faces"] == 1
+    assert client.get("/api/cases/typical/meshes/bogus").status_code == 404
+
+    # A live run replaces the forecast volume, so the precomputed forecast surface must be hidden.
+    assert client.post("/api/cases/typical/predict").status_code == 200
+    assert client.get("/api/cases/typical/meshes/predicted").status_code == 422
+    assert "predicted" in client.get("/api/cases/typical").json()["mesh_errors"]

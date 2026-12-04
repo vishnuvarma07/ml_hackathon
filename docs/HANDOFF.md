@@ -38,12 +38,15 @@ Ownership: Kai owns `src/`, `tests/`, `configs/`, `reports/`, `data/`, `models/`
   visual aid, not a metric. Applies to the prediction/baseline and actual columns.
 - **Keyboard**: ↑/↓ step one slice, PgUp/PgDn five, along the last plane clicked. Loading spinners.
 
+- **December 4 (Kai's UI brief):** timeline, 3D + slices mode with linked lung surfaces and a cut plane,
+  signed-change and forecast-error overlays with scales, the five-endpoint results table, and
+  `import_demo_package.py` for `src.package_demo` output. See STATUS-FOR-KAI.md.
+
 ## What does not work yet / untested
 
 1. **The live model path has not run against Kai's real `src.model` + checkpoint.** It is tested only
    with a fake model script (no torch on this Mac). First thing to verify on Kai's PC (Codex task 1).
 2. **No real cases imported yet.** They need Kai's processed NPZs (Kai item 2).
-3. **No 3D view.** Tri-planar only. A plan is in task 4.
 4. No frontend unit tests; the frontend was checked manually in the browser.
 5. Volumes are gzip-compressed on each request. That's fine for a few cases.
 
@@ -54,7 +57,7 @@ Ownership: Kai owns `src/`, `tests/`, `configs/`, `reports/`, `data/`, `models/`
 ```bash
 cd backend && python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/make_synthetic_case.py          # writes demo_data/cases/synthetic-phantom
-.venv/bin/python -m pytest -q                            # 7 tests
+.venv/bin/python -m pytest -q                            # 8 tests
 .venv/bin/uvicorn app.main:app --port 8000               # API
 cd ../frontend && npm install && npm run dev             # http://localhost:5173 (proxies /api → :8000)
 ```
@@ -147,9 +150,7 @@ only as history.
    orientation against Kai's QC PNGs: anterior up in axial, superior up in coronal and sagittal, and
    patient left on screen right.
 3. ~~Draw the `covered` mask~~ (done).
-4. **3D view (only if 1–3 are done):** lung surface with `src.mesh` logic (marching cubes on
-   `lung_mask`), served as PLY or JSON from a new route and shown with three.js. Earlier vs predicted
-   surfaces side by side. Keep it optional and behind a tab.
+4. ~~3D view~~ (done December 4: `Surfaces3D.tsx`, `/api/cases/{id}/meshes/{kind}`).
 5. Demo polish: ~~change overlay, keyboard stepping, spinners~~ (done); preloading the next case.
 6. Add a frontend smoke test (Playwright: load the synthetic case, assert the SYNTHETIC banner and the
    "Model unavailable" message).

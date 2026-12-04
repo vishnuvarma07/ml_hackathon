@@ -66,3 +66,25 @@ code { background: #21262d; padding: 1px 4px; border-radius: 4px; }
 .results ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: #8b949e; }
 .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid #30363d; border-top-color: #58a6ff; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -2px; margin-right: 6px; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.headline { font-size: 13px; padding: 6px 12px; border-left: 3px solid #3fb950; background: #0f1a12; border-radius: 4px; margin: 6px 0; }
+.good { color: #3fb950; }
+.timeline button:disabled { text-decoration: line-through; }
+.toolbar .group.active > span:first-child { color: #ffc800; }
+.surface-cell { position: relative; min-height: 0; aspect-ratio: 4 / 3; }
+.surface-view { position: absolute; inset: 0; overflow: hidden; }
+.surface-view canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.dir-label { position: absolute; transform: translate(-50%, -50%); font: 600 12px system-ui; color: #ffc800; text-shadow: 0 0 3px #000; pointer-events: none; }
+.surface-tag { position: absolute; left: 6px; bottom: 4px; font-size: 11px; color: #c9d1d9; text-shadow: 0 0 3px #000; pointer-events: none; }
+.legend .scale { display: inline-block; width: 140px; height: 10px; border: 1px solid #30363d; border-radius: 2px; }
+.legend .scale-label { font-variant-numeric: tabular-nums; color: #c9d1d9; }
+.metrics-row { display: grid; grid-template-columns: minmax(240px, 1fr) 3fr; gap: 14px; align-items: start; margin-top: 16px; }
+.metrics-row .metrics, .metrics-row .results { margin: 0; }
+.cell-note { font-size: 11px; color: #8b949e; font-weight: normal; max-width: 260px; margin-left: auto; }
+.results td:first-child .cell-note { margin-left: 0; }
+.outcome { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid #30363d; text-transform: uppercase; letter-spacing: 0.03em; }
+.outcome.better { color: #3fb950; border-color: #238636; }
+.outcome.not-better, .outcome.limitation { color: #f0883e; border-color: #9e6a03; }
+.outcome.inconclusive { color: #8b949e; }
+@media (max-width: 1000px) { .metrics-row { grid-template-columns: 1fr; } }
+.timeline button { text-transform: none; }
+.num-cell { white-space: nowrap; }

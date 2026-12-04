@@ -4,7 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .cases import CaseError, CaseStore
@@ -71,6 +71,13 @@ def create_app(settings=None) -> FastAPI:
                    "Cache-Control": "no-store"}
         return Response(body, media_type="application/octet-stream", headers=headers)
 
+    @app.get("/api/cases/{case_id}/meshes/{kind}")
+    def mesh_bytes(case_id: str, kind: str):
+        file, meta = guarded(lambda: store.mesh(case_id, kind))
+        return FileResponse(file, media_type="application/octet-stream",
+                            headers={"X-Mesh-Meta": json.dumps(meta, separators=(",", ":")),
+                                     "Cache-Control": "no-store"})
+
     @app.post("/api/cases/{case_id}/predict")
     def predict(case_id: str):
         manifest = guarded(lambda: store.manifest(case_id))
@@ -102,7 +109,8 @@ def create_app(settings=None) -> FastAPI:
         reported.pop("_comment", None)
         report = REPO_ROOT / reported["source"]
         text = report.read_text(encoding="utf-8") if report.is_file() else ""
-        values = [v for row in reported["rows"] for v in row["values"]] + reported["notes"]
+        checked = ("count", "copy", "model", "other", "detail")
+        values = [row[k] for row in reported["rows"] for k in checked if row.get(k)] + reported["notes"]
         reported["verified_against_report"] = bool(text) and all(v in text for v in values)
         imported = settings.data_dir / "metrics" / "cohort.json"
         return {"reported": reported,

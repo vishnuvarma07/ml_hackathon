@@ -45,6 +45,19 @@ def phantom(nodule_radius_vox: float, seed: int) -> np.ndarray:
     return hu
 
 
+def write_surface(path: Path, mask: np.ndarray) -> None:
+    """Binary PLY in LPS millimetres, same format as Kai's src.mesh.write_mesh."""
+    from skimage.measure import marching_cubes
+    vertices, faces, _, _ = marching_cubes(np.pad(mask, 1), level=0.5, allow_degenerate=False)
+    points = (vertices[:, ::-1] - 1) * np.asarray(SPACING) @ DIRECTION.T + np.asarray(ORIGIN)
+    header = (f"ply\nformat binary_little_endian 1.0\ncomment Coordinates: LPS millimeters\n"
+              f"element vertex {len(points)}\nproperty float x\nproperty float y\nproperty float z\n"
+              f"element face {len(faces)}\nproperty list uchar int vertex_indices\nend_header\n")
+    records = np.empty(len(faces), dtype=[("count", "u1"), ("indices", "<i4", (3,))])
+    records["count"], records["indices"] = 3, faces
+    path.write_bytes(header.encode("ascii") + points.astype("<f4").tobytes() + records.tobytes())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case-id", default="synthetic-phantom")
@@ -91,6 +104,12 @@ def main():
             "provenance": {"source": "synthetic_fixture",
                            "note": "Synthetic 48³ crop copied from the synthetic follow-up. NOT a model output."},
         }
+    # Lung surfaces for the 3D view. The synthetic case has no forecast surface on purpose:
+    # its "prediction" is a labeled test crop, not a model output.
+    actual_lung = (actual < -500) & inside & covered
+    write_surface(folder / "earlier.ply", lung)
+    write_surface(folder / "actual.ply", actual_lung)
+    manifest["meshes"] = {"earlier": {"file": "earlier.ply"}, "actual": {"file": "actual.ply"}}
     (folder / "case.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Wrote synthetic case to {folder}")
 

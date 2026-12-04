@@ -52,14 +52,26 @@ One directory per case: `demo_data/cases/<case_id>/` (`case_id`: letters, digits
 }
 ```
 
-- `earlier` is required. `actual`, `predicted`, `masks` and `measured_metrics` are optional.
+- `earlier` is required. `actual`, `predicted`, `masks`, `meshes` and `measured_metrics` are optional.
+- `meshes` (optional): `{"earlier"|"predicted"|"actual": {"file": "<name>.ply"}}` — lung surfaces written by
+  Kai's `src.mesh.write_mesh`: **binary little-endian PLY, float x/y/z vertices in LPS millimetres**,
+  triangle faces (`list uchar int`). Same physical frame as the CT grid, so the 3D cut plane lines up with
+  the CT slice. If a live run replaces the precomputed forecast, the stored `predicted` surface is hidden
+  (it no longer matches).
 - `actual` = the follow-up (T1) rigidly aligned to the earlier grid (`later` in Kai's processed NPZ).
   It is display-only and never sent to the model.
 - `predicted` (optional) = a forecast Kai precomputed offline. A live run (section 4) overrides it.
 - `synthetic: true` makes the UI show a SYNTHETIC banner and badge everything as non-real.
 - `measured_metrics` is copied verbatim from Kai's `src.evaluate` `metrics.json` (`baseline_*` is the
   copy-earlier baseline). The app never computes metrics. No patient identifiers are stored.
-- Create cases with `backend/scripts/import_case.py` (real) or `backend/scripts/make_synthetic_case.py`.
+- Create cases with:
+  - `backend/scripts/import_demo_package.py` — **preferred**: imports one folder written by Kai's
+    `python -m src.package_demo --output <dir>` (`earlier/forecast/actual.npz`, `coverage.npz` with
+    `covered` + `lung`, `earlier/forecast/actual.ply`, `metrics.json` with `copy_lung_mae_hu`,
+    `forecast_lung_mae_hu`, `checkpoint_sha256`).
+  - `backend/scripts/import_case.py` — a `src.preprocess` NPZ plus an optional forecast and `metrics.json`.
+  - `backend/scripts/make_synthetic_case.py` — the labeled synthetic phantom (with lung surfaces for the
+    earlier and actual scans, none for its test-fixture "forecast").
 
 ## 3. Model artifact and required preprocessing
 
@@ -101,11 +113,12 @@ All errors: `{"error": {"code": "...", "message": "..."}}`.
 | `GET /api/health` | `{status, disclaimer, cases, model: {available, reason \| checkpoint, device, busy}}` |
 | `GET /api/model` | model status object (as above) |
 | `GET /api/cases` | `{cases: [{case_id, label, synthetic}]}` |
-| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, measured_metrics}` |
+| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, meshes: {kind: meta}, mesh_errors, measured_metrics}` |
+| `GET /api/cases/{id}/meshes/{earlier\|predicted\|actual}` | the PLY file; `X-Mesh-Meta` header `{vertices, faces, units, kind}`. `422` if missing or stale, `404` for unknown kinds |
 | `GET /api/cases/{id}/volumes/{kind}` | raw bytes, little-endian, C-order Z/Y/X; `int16` HU or `uint8` mask. Metadata in the `X-Volume-Meta` JSON header |
 | `POST /api/cases/{id}/predict` | `200 {status: "complete", volume: meta}` · `503 model_unavailable` · `500 prediction_failed` · `404 not_found` |
 | `GET /api/metrics` | imported cohort metrics, or `{available: false}` |
-| `GET /api/results` | `{reported, imported}`: `reported` = held-out table quoted from `reports/pilot-results.md` (via `backend/app/reported_results.json`, with `verified_against_report`); `imported` = `demo_data/metrics/cohort.json` or `null` |
+| `GET /api/results` | `{reported, imported}`: `reported` = held-out endpoint table quoted from `docs/ML-EXPERIMENT-STATUS.md` (via `backend/app/reported_results.json`, with `verified_against_report`); `imported` = `demo_data/metrics/cohort.json` or `null` |
 
 `kind` ∈ `earlier`, `predicted`, `actual`, `baseline` (copy-earlier, computed as earlier clipped to
 [-1000, 400]; labeled "not a prediction"), `lung`, `covered`.
@@ -120,13 +133,23 @@ A real 165×151×151 case is about 7.5 MB per volume as int16 (gzip-compressed i
 
 The app computes no metrics. It shows two things, both produced by Kai:
 
-1. **Held-out table** (always shown): the 150-patient-expansion table in `reports/pilot-results.md`,
-   transcribed into `backend/app/reported_results.json`. `backend/tests/test_api.py` fails if any number
+1. **Held-out endpoint table** (always shown, with test counts): whole-lung error, lung surface, existing
+   nodule regions, nodule growth and new-lesion visibility from `docs/ML-EXPERIMENT-STATUS.md`,
+   transcribed into `backend/app/reported_results.json`. The first row is also shown as a headline above
+   the viewer. `backend/tests/test_api.py` fails if any number
    there is missing from the report, and the UI shows a warning if the check fails at runtime. When Kai
    updates the report, update that JSON in the same commit.
 2. **Per-case and imported cohort metrics**: copied by `import_case.py` from `src.evaluate`'s
    `metrics.json` (`patients[]` rows with `patient_id`, `baseline_*`/`model_*` keys, and a `metrics`
    macro block).
 
-The "Change vs earlier" overlay tints |scan − earlier| (both clipped to [-1000, 400] HU, from 100 HU) and
-is labeled as a visual aid. It is not a metric.
+Overlays (visual aids, never metrics; both scans clipped to [-1000, 400] HU):
+- **Change vs earlier**: signed (scan − earlier), blue darker / orange brighter, from ±100 to ±500 HU.
+- **Forecast error**: |forecast − actual| (or copy-forward − actual), 50 to 400 HU, drawn only where
+  `covered` = 1, on the forecast column. Needs an actual follow-up.
+
+## 7. Time horizons
+
+The timeline offers Baseline and 12 mo (the annual checkpoint). 3 and 6 months are shown disabled until a
+model output **and** an evaluation exist for those horizons. To add one, Kai provides a checkpoint/CLI per
+horizon and its held-out results; the adapter and `case.json` would gain a `horizon` field.

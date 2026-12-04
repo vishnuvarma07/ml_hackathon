@@ -43,7 +43,12 @@ export type CaseDetail = CaseSummary & {
   volumes: Partial<Record<VolumeKind, VolumeMeta>>;
   volume_errors: Partial<Record<VolumeKind, string>>;
   measured_metrics: MeasuredMetrics;
+  meshes: Partial<Record<MeshKind, MeshMeta>>;
+  mesh_errors: Partial<Record<MeshKind, string>>;
 };
+
+export type MeshKind = "earlier" | "predicted" | "actual";
+export type MeshMeta = { vertices: number; faces: number; units: string; kind: MeshKind };
 
 export type VolumeKind = "earlier" | "predicted" | "actual" | "baseline" | "lung" | "covered";
 
@@ -57,14 +62,25 @@ export type ModelStatus = {
 
 export type Health = { status: string; disclaimer: string; cases: number; model: ModelStatus };
 
+export type ReportedRow = {
+  endpoint: string;
+  metric: string;
+  count: string;
+  copy: string;
+  copy_label?: string;
+  model: string;
+  other: string;
+  other_label?: string;
+  outcome: "better" | "not better" | "inconclusive" | "limitation" | string;
+  detail: string;
+};
+
 export type ReportedResults = {
   source: string;
-  section: string;
   measured_by: string;
-  cohort: string;
-  patients: number;
-  columns: string[];
-  rows: { method: string; kind: "baseline" | "model"; values: string[] }[];
+  model: string;
+  columns: { count: string; copy: string; model: string; other: string };
+  rows: ReportedRow[];
   notes: string[];
   verified_against_report: boolean;
 };
@@ -116,6 +132,16 @@ export const api = {
     getJson<{ status: string; volume: VolumeMeta }>(`/api/cases/${encodeURIComponent(id)}/predict`, {
       method: "POST",
     }),
+  async mesh(id: string, kind: MeshKind): Promise<ArrayBuffer> {
+    let response: Response;
+    try {
+      response = await fetch(`/api/cases/${encodeURIComponent(id)}/meshes/${kind}`);
+    } catch {
+      throw new ApiError("network", "Cannot reach the backend.", 0);
+    }
+    if (!response.ok) throw await failure(response);
+    return response.arrayBuffer();
+  },
   async volume(id: string, kind: VolumeKind): Promise<LoadedVolume> {
     let response: Response;
     try {

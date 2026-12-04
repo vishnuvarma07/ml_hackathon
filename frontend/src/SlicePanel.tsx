@@ -7,7 +7,7 @@ type Props = {
   volume: LoadedVolume | null;
   mask: LoadedVolume | null; // optional outline overlay (e.g. lung)
   fov?: LoadedVolume | null; // where 0, this scan has no data (outside the follow-up's field of view)
-  diffAgainst?: LoadedVolume | null; // when set, tint |this − diffAgainst| (visual aid only)
+  overlay?: Overlay | null; // colour overlay (visual aid only, never a metric)
   shape: Shape; // reference grid
   spacing: [number, number, number];
   cursor: Cursor;
@@ -15,13 +15,25 @@ type Props = {
   onCursor: (cursor: Cursor) => void;
 };
 
-/** Change-overlay thresholds in HU: below DIFF_MIN no tint, full tint at DIFF_FULL. */
-export const DIFF_MIN = 100;
-export const DIFF_FULL = 500;
+/**
+ * Overlays compare scans in the model's clipped HU range [-1000, 400].
+ * change: signed (this − earlier); no tint below CHANGE_MIN, full tint at CHANGE_FULL.
+ * error:  |this − actual|, only inside the follow-up's coverage; ramps from ERROR_MIN to ERROR_FULL.
+ */
+export const CHANGE_MIN = 100;
+export const CHANGE_FULL = 500;
+export const ERROR_MIN = 50;
+export const ERROR_FULL = 400;
+export const CHANGE_UP: [number, number, number] = [255, 120, 30];
+export const CHANGE_DOWN: [number, number, number] = [40, 140, 255];
+export const ERROR_COLOR: [number, number, number] = [230, 40, 230];
+export type Overlay =
+  | { kind: "change"; ref: LoadedVolume }
+  | { kind: "error"; ref: LoadedVolume; coverage: LoadedVolume | null };
 const clip = (v: number) => Math.max(-1000, Math.min(400, v));
 
 /** One plane of one volume, drawn on the reference grid with a synchronized crosshair. */
-export function SlicePanel({ plane, volume, mask, fov, diffAgainst, shape, spacing, cursor, window, onCursor }: Props) {
+export function SlicePanel({ plane, volume, mask, fov, overlay, shape, spacing, cursor, window, onCursor }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const { w, h, mmW, mmH } = planeSize(plane, shape, spacing);
 
@@ -48,13 +60,22 @@ export function SlicePanel({ plane, volume, mask, fov, diffAgainst, shape, spaci
         } else {
           const g = Math.max(0, Math.min(255, ((value - low) / window.width) * 255));
           let r = g, gr = g, b = g;
-          if (diffAgainst) {
-            const ref = sample(diffAgainst, z, y, x);
-            const d = clip(value) - clip(ref); // compare in the model's clipped HU range
-            if (!Number.isNaN(ref) && Math.abs(d) >= DIFF_MIN) {
-              const a = Math.min(1, Math.abs(d) / DIFF_FULL) * 0.75;
-              const [tr, tg, tb] = d > 0 ? [255, 120, 30] : [40, 140, 255];
-              r = r * (1 - a) + tr * a; gr = gr * (1 - a) + tg * a; b = b * (1 - a) + tb * a;
+          if (overlay) {
+            const ref = sample(overlay.ref, z, y, x);
+            let a = 0;
+            let tint = ERROR_COLOR;
+            if (!Number.isNaN(ref)) {
+              const d = clip(value) - clip(ref);
+              if (overlay.kind === "change" && Math.abs(d) >= CHANGE_MIN) {
+                a = Math.min(1, Math.abs(d) / CHANGE_FULL) * 0.75;
+                tint = d > 0 ? CHANGE_UP : CHANGE_DOWN;
+              } else if (overlay.kind === "error" && Math.abs(d) >= ERROR_MIN
+                && (!overlay.coverage || sample(overlay.coverage, z, y, x) > 0)) {
+                a = Math.min(1, (Math.abs(d) - ERROR_MIN) / (ERROR_FULL - ERROR_MIN)) * 0.8;
+              }
+            }
+            if (a > 0) {
+              r = r * (1 - a) + tint[0] * a; gr = gr * (1 - a) + tint[1] * a; b = b * (1 - a) + tint[2] * a;
             }
           }
           image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b;
@@ -82,7 +103,7 @@ export function SlicePanel({ plane, volume, mask, fov, diffAgainst, shape, spaci
     ctx.moveTo(cx + 0.5, 0); ctx.lineTo(cx + 0.5, h);
     ctx.moveTo(0, cy + 0.5); ctx.lineTo(w, cy + 0.5);
     ctx.stroke();
-  }, [plane, volume, mask, fov, diffAgainst, shape, cursor, window, w, h]);
+  }, [plane, volume, mask, fov, overlay, shape, cursor, window, w, h]);
 
   // Alt/Option + wheel scrolls slices along this plane's normal; a plain wheel still scrolls the page.
   const latest = useRef({ cursor, onCursor });

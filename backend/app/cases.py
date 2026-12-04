@@ -13,7 +13,9 @@ from .volumes import Volume, VolumeError, describe, make_volume, offset_on, read
 CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SCAN_KINDS = ("earlier", "predicted", "actual", "baseline")
 MASK_KINDS = ("lung", "covered")
+MESH_KINDS = ("earlier", "predicted", "actual")
 COPY_LOW, COPY_HIGH = -1000, 400   # Kai's clip range for the copy baseline and forecasts
+MAX_MESH_BYTES = 200 * 2**20
 
 
 class CaseError(LookupError):
@@ -102,6 +104,25 @@ class CaseStore:
         reference = self._ref_volume(case_id, volumes["earlier"])
         return volume, {**describe(volume, offset_on(reference, volume, kind)), "provenance": provenance}
 
+    def mesh(self, case_id: str, kind: str) -> tuple[Path, dict]:
+        """Lung-surface PLY (binary, LPS millimetres) written by Kai's src.mesh."""
+        if kind not in MESH_KINDS:
+            raise CaseError(f"Unknown mesh kind '{kind}'")
+        ref = self.manifest(case_id).get("meshes", {}).get(kind)
+        if not ref:
+            raise VolumeError(f"This case has no {kind} lung surface")
+        if kind == "predicted" and self.live_prediction(case_id):
+            raise VolumeError("The stored forecast surface belongs to the precomputed forecast, "
+                              "not the latest live run, so it is hidden")
+        folder = self.directory(case_id).resolve()
+        file = (folder / ref["file"]).resolve()
+        if folder not in file.parents or not file.is_file():
+            raise VolumeError(f"Lung surface file for {kind} not found")
+        if file.stat().st_size > MAX_MESH_BYTES:
+            raise VolumeError(f"Lung surface file for {kind} is too large")
+        info = read_ply_header(file)
+        return file, {**info, "kind": kind, "provenance": ref.get("provenance", {})}
+
     def summary(self, case_id: str) -> dict:
         manifest = self.manifest(case_id)
         return {"case_id": case_id, "label": manifest.get("label", case_id),
@@ -120,9 +141,17 @@ class CaseStore:
                 available[kind] = self.volume(case_id, kind)[1]
             except (VolumeError, OSError) as error:
                 errors[kind] = str(error)
+        meshes, mesh_errors = {}, {}
+        for kind in manifest.get("meshes", {}):
+            try:
+                meshes[kind] = self.mesh(case_id, kind)[1]
+            except (VolumeError, CaseError, OSError) as error:
+                mesh_errors[kind] = str(error)
         return {
             **self.summary(case_id),
             "description": manifest.get("description", ""),
+            "meshes": meshes,
+            "mesh_errors": mesh_errors,
             "reference": available.get("earlier"),
             "volumes": available,
             "volume_errors": errors,
@@ -131,3 +160,24 @@ class CaseStore:
 
     def prediction_ref_exists(self, case_id: str, manifest: dict) -> bool:
         return bool(self.live_prediction(case_id) or manifest["volumes"].get("predicted"))
+
+
+def read_ply_header(path: Path) -> dict:
+    """Validate a binary little-endian triangle PLY and return its vertex/face counts."""
+    with path.open("rb") as stream:
+        head = stream.read(4096)
+    end = head.find(b"end_header\n")
+    if not head.startswith(b"ply\n") or end < 0:
+        raise VolumeError(f"{path.name} is not a PLY file")
+    lines = head[:end].decode("ascii", "replace").splitlines()
+    if "format binary_little_endian 1.0" not in lines:
+        raise VolumeError(f"{path.name} must be binary little-endian PLY")
+    counts = {}
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "element":
+            counts[parts[1]] = int(parts[2])
+    if not counts.get("vertex") or not counts.get("face"):
+        raise VolumeError(f"{path.name} has no vertices or faces")
+    return {"vertices": counts["vertex"], "faces": counts["face"],
+            "units": "LPS millimetres"}

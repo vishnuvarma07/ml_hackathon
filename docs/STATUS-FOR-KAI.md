@@ -1,6 +1,56 @@
-# LungTwin demo: status and Kai's checklist (December 3, 2026)
+# LungTwin demo: status and Kai's checklist (updated December 4, 2026)
 
 Demo day: **December 7**. Everything below is on `main`. Research prototype, not a clinical tool.
+
+## Update, December 4: your UI brief is implemented
+
+Built from [UI-MOCKUP-FOR-VISHNU.md](UI-MOCKUP-FOR-VISHNU.md) and [ML-EXPERIMENT-STATUS.md](ML-EXPERIMENT-STATUS.md):
+
+| Brief item | Status |
+|---|---|
+| Timeline: Baseline · 3 mo · 6 mo · 12 mo | Done. 3 and 6 mo are visibly disabled ("no model output or evaluation"). Baseline shows the earlier CT alone. |
+| View: CT slices · 3D + slices | Done. 3D shows lung surfaces (Kai's PLY) for earlier, forecast and actual, with the linked CT slice under each. |
+| Linked camera | Done. One shared camera: rotate/pan/zoom in any panel moves all of them. "Reset view" restores anterior view, superior up. |
+| Cut plane ↔ CT slice | Done. Pick axial/coronal/sagittal; move it with the slider, ↑/↓, or Alt + drag / Alt + scroll on a 3D panel. Surfaces are clipped at the same LPS-mm position as the CT slice below. |
+| Direction labels | Done (S/I/A/P/R/L on every 3D panel). Meshes are labeled "Lung surface (automatic mask)". |
+| Signed change scale; forecast error with its own scale, hidden outside coverage | Done. "Change vs earlier" (blue/orange, ±100…±500 HU) and "Forecast error" (magenta, 50…400 HU, only where `covered` = 1). |
+| Copy-forward toggle, crosshair, windows, coverage hatching, provenance labels, running state | Kept. Button is now "Run forecast"; the earlier CT stays visible while it runs. |
+| Metrics: case scores vs copy-forward; cohort results with counts | Done. Results table quotes your five endpoints with their denominators and outcomes (whole-lung better; surface not better; nodule regions not better; growth inconclusive; new lesions a limitation). A test fails if any number is not in `ML-EXPERIMENT-STATUS.md`. The whole-lung row is also a headline above the viewer. |
+| Demo cases from `src.package_demo` | Done: `backend/scripts/import_demo_package.py` imports a `typical` / `failure` folder as-is (volumes, coverage, 3 meshes, per-case metrics, checkpoint SHA-256). |
+
+Verified on the Mac with the synthetic phantom only (8 backend tests, strict build, browser check of every
+item above). **Not yet verified on real data**: the demo-acceptance steps in your brief need your PC.
+
+### Your new checklist (replaces step 3 below)
+
+```powershell
+git switch main; git pull
+.\.venv\Scripts\python.exe -m pip install fastapi==0.115.12 uvicorn==0.34.2 httpx==0.28.1 pytest==8.3.5
+Set-Location frontend; npm install; npm run build; Set-Location ..
+.\.venv\Scripts\python.exe -m src.package_demo --output D:\LungTwinDemo
+.\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\typical --case-id typical --label "Held-out case: typical result"
+.\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\failure --case-id failure --label "Held-out case: weakest result"
+$env:LUNGTWIN_CHECKPOINT = "D:\LungTwin\models\cohort150.pt"; $env:LUNGTWIN_PYTHON = "D:\LungTwin\.venv\Scripts\python.exe"; $env:LUNGTWIN_DEVICE = "cuda"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --port 8000
+```
+
+Then run your demo acceptance at `http://localhost:8000`:
+1. Open `typical`, switch to **3D + slices**, rotate each panel (they move together).
+2. Move the cut plane across a landmark (carina, aortic arch, diaphragm dome) and check the CT slice below
+   shows the same place. Do it for all three planes.
+3. Check orientation: anterior up in axial, superior up in coronal/sagittal, patient left on screen right;
+   in 3D the "Reset view" is anterior with S up and L on the right.
+4. In CT slices on `typical`, check the hatched uncovered region on the actual follow-up.
+5. Press **Run forecast** once (badge: "Live forecast · cohort150.pt · …s on cuda"). Note: this replaces
+   the precomputed forecast, so its stored surface is hidden for that case. Keep `failure` (or a re-import
+   of `typical`) as the labeled precomputed case for the live demo.
+
+Remaining questions for you: is "Held-out case: weakest result" OK to
+show as an honest failure case? Is `D:\LungTwinDemo` outside the repo (it must stay out of Git)?
+
+---
+
+## Earlier status (December 3)
 
 **TL;DR:** The app works end to end on synthetic data. It already shows your 150-patient held-out
 results. Three things only you can do will turn it into the real demo: run it once with the real
