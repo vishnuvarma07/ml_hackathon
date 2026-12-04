@@ -1,6 +1,63 @@
-# LungTwin demo: status and Kai's checklist (updated December 4, 2026)
+# LungTwin demo: status and Kai's checklist (updated December 4, 2026, evening)
 
-Demo day: **December 7**. Everything below is on `main`. Research prototype, not a clinical tool.
+Demo day: **December 7**. Research prototype, not a clinical tool.
+
+## P0 from VISHNU-APP-IMPLEMENTATION.md: done on branch `product/anatomy-layers`
+
+| Brief item | Status |
+|---|---|
+| Header: Case, Timeline, Run forecast; provenance visible; 3/6 mo disabled with an accessible explanation, nothing interpolated | Done |
+| Columns **Baseline CT / 12-month model forecast / Actual follow-up CT**; CT slices by default; view, plane and overlay controls next to the viewer; one column at narrow widths, no horizontal scroll | Done (checked at 700 px) |
+| Rarely used controls collapsible ("Display options and keyboard help"); **How to read this** with your wording; tooltips on hover **and keyboard focus**; text for loading/missing/error states | Done |
+| Compact case scores, "lower is better", labeled as the **packaged precomputed forecast**, flagged when a live run is shown; "copy-forward had lower error on this case" when true; full table in **Evaluation results** | Done |
+| **Change vs baseline** (signed, shared limits), **Forecast error** → **Copy-forward error** when the middle pane is copy-forward; disabled with a reason when there is no actual scan | Done |
+| Layer system: lung surface, airways, pulmonary vessels; slots for nodule markers (points) and ribs/spine; toggle, **Isolate**, **Reset layers**, **Show lung surface**, lung opacity; same colour per layer in every panel, provenance in text (Baseline / Observed follow-up / Forecast-derived / baseline reference); "Vessels unavailable for this forecast"-style notes | Done |
+| Shared camera, cut plane, LPS mm, no per-mesh centring; layers fetched on demand in 3D, keyed by case and forecast revision, stale requests aborted, replaced geometry disposed; WebGL failure leaves CT slices working | Done |
+| Backend layer catalog, `GET /api/cases/{id}/meshes/{role}/{layer}`, legacy `meshes` compatible, path checks, `layers.json` import with required metadata | Done (contract section 8) |
+| P1 live forecast surface | **Not started** (kept separate, as asked). Live runs still hide forecast-derived layers. |
+
+### Checks run
+
+On this Mac with the **synthetic fixture only** (a phantom with airways, vessels, one SYNTHETIC marker, a
+forecast without vessels, and a second synthetic case without a forecast or vessels):
+- 10 backend tests: legacy compatibility, missing and invalid layers, path escape, unknown ids, markers,
+  baseline reference surviving a live run, forecast-derived layer hidden, importer rejecting a forecast layer
+  without `forecast_revision`.
+- Strict TypeScript build.
+- In the browser: toggle, Isolate, Show lung surface, Reset, opacity; missing-layer notes; switching cases shows
+  and fetches only the new case's layers (a race that fetched the old catalogue was found and fixed); WebGL
+  blocked → message plus working CT; 700 px layout; tooltip on focus; Copy-forward error label.
+
+**Not checked (needs your PC):** everything on `Annual holdout (typical)`, real anatomy assets, orientation
+against source slices, and the live run.
+
+### What you need to supply for anatomy
+
+Per demo case, add to the `src.package_demo` output folder:
+1. PLY meshes in `src.mesh.write_mesh` format (binary little-endian, LPS mm), e.g. `earlier_airways.ply`,
+   `actual_airways.ply`, `earlier_vessels.ply`, `actual_vessels.ply`, plus forecast-derived ones if you have them.
+2. Optional reviewed nodule markers: `nodules.json` = `{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "..."}]}`.
+3. A `layers.json` listing each file with `role`, `layer`, `segmentation` (method), and `forecast_revision` for
+   forecast-derived files, or `derived_from: "earlier"` for a baseline reference. Full format:
+   `python backend/scripts/import_demo_package.py --help`.
+
+Then re-import:
+
+```powershell
+git fetch; git switch product/anatomy-layers
+Set-Location frontend; npm install; npm run build; Set-Location ..
+.\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\typical --case-id typical --label "Typical example"
+.\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\failure --case-id failure --label "Copy-forward performed better"
+```
+
+Use the "Copy-forward performed better" label only if that case's saved scores really show it (the case
+summary says "copy-forward had lower error on this case" when they do). Otherwise keep "weakest result".
+
+Then run the acceptance list in VISHNU-APP-IMPLEMENTATION.md on `typical` (3D linking, cut plane through
+a landmark in all three axes, L/R and S/I orientation, hatch) and, with your anatomy files, isolate airways and
+vessels and bring back the lung surface.
+
+---
 
 ## Update, December 4: your UI brief is implemented
 

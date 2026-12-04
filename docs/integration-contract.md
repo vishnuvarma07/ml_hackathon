@@ -113,7 +113,8 @@ All errors: `{"error": {"code": "...", "message": "..."}}`.
 | `GET /api/health` | `{status, disclaimer, cases, model: {available, reason \| checkpoint, device, busy}}` |
 | `GET /api/model` | model status object (as above) |
 | `GET /api/cases` | `{cases: [{case_id, label, synthetic}]}` |
-| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, meshes: {kind: meta}, mesh_errors, measured_metrics}` |
+| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, meshes: {kind: meta}, mesh_errors, layers: {role: {layer: meta}}, layer_errors: {role: {layer: message}}, measured_metrics}` |
+| `GET /api/cases/{id}/meshes/{role}/{layer}` | one anatomy layer: PLY bytes, or JSON `{…meta, points}` for markers; `X-Mesh-Meta` header. `422` with "<Layer> unavailable for this <baseline\|forecast\|follow-up>" if absent or stale; `404` for unknown roles/layers |
 | `GET /api/cases/{id}/meshes/{earlier\|predicted\|actual}` | the PLY file; `X-Mesh-Meta` header `{vertices, faces, units, kind}`. `422` if missing or stale, `404` for unknown kinds |
 | `GET /api/cases/{id}/volumes/{kind}` | raw bytes, little-endian, C-order Z/Y/X; `int16` HU or `uint8` mask. Metadata in the `X-Volume-Meta` JSON header |
 | `POST /api/cases/{id}/predict` | `200 {status: "complete", volume: meta}` · `503 model_unavailable` · `500 prediction_failed` · `404 not_found` |
@@ -153,3 +154,37 @@ Overlays (visual aids, never metrics; both scans clipped to [-1000, 400] HU):
 The timeline offers Baseline and 12 mo (the annual checkpoint). 3 and 6 months are shown disabled until a
 model output **and** an evaluation exist for those horizons. To add one, Kai provides a checkpoint/CLI per
 horizon and its held-out results; the adapter and `case.json` would gain a `horizon` field.
+
+## 8. Anatomy layers (P0, December 4)
+
+Optional `case.json` key, indexed by scan role and an **allowlisted** layer id:
+
+```json
+"layers": {
+  "earlier":   {"airways": {"file": "layers/earlier_airways.ply", "segmentation": "automatic airway mask (method)"},
+                "nodule_markers": {"file": "layers/earlier_nodule_markers.json", "segmentation": "reviewed annotation (source)"}},
+  "predicted": {"airways": {"file": "layers/predicted_airways.ply", "segmentation": "...", "forecast_revision": "<sha256 or run id>"},
+                "pulmonary_vessels": {"file": "layers/predicted_pulmonary_vessels.ply", "segmentation": "...", "derived_from": "earlier"}},
+  "actual":    {"pulmonary_vessels": {"file": "layers/actual_pulmonary_vessels.ply", "segmentation": "..."}}
+}
+```
+
+| Layer id | Geometry | Notes |
+|---|---|---|
+| `lung_surface` | PLY mesh | Legacy `meshes` entries appear as this layer; no repackaging needed |
+| `airways` | PLY mesh | |
+| `pulmonary_vessels` | PLY mesh | Separate artery/vein ids only when Kai supplies reviewed separate labels |
+| `nodule_markers` | JSON points | `{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "..."}]}`, 1–500 points, drawn as 3 mm spheres, display only |
+| `ribs_spine` | PLY mesh | Optional slot |
+
+Rules:
+- All geometry in patient-space **LPS millimetres**, same frame as the CT grid. The viewer never centres or
+  normalises a mesh; every layer shares the camera and the CT cut plane.
+- Unknown layer ids are ignored. Files must resolve inside the case directory. PLY must be binary
+  little-endian; marker JSON must declare `LPS_mm`.
+- `predicted` layers need `forecast_revision`, unless `derived_from: "earlier"`. Then the layer is a
+  **baseline reference**, labeled as such, and survives a live run. Forecast-derived layers are hidden after a
+  live run because they belong to the precomputed forecast.
+- The forecast panel shows no anatomy if the case has no forecast volume.
+- Import: put a `layers.json` in the `src.package_demo` folder (format in `import_demo_package.py --help`).
+  `segmentation` is required for every entry. Existing packages without it import unchanged.
