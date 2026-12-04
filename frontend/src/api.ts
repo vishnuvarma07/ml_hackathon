@@ -7,6 +7,7 @@ export type Provenance = {
   device?: string;
   seconds?: number;
   input_synthetic?: boolean;
+  forecast_revision?: string;
   note?: string;
 };
 
@@ -47,6 +48,29 @@ export type CaseDetail = CaseSummary & {
   mesh_errors: Partial<Record<MeshKind, string>>;
   layers: Partial<Record<MeshKind, Partial<Record<LayerId, MeshMeta>>>>;
   layer_errors: Partial<Record<MeshKind, Partial<Record<LayerId, string>>>>;
+  forecast: ForecastInfo;
+};
+
+export type ForecastSource = "live" | "precomputed";
+export type SurfaceStatus = { status: "ok" | "unavailable"; reason?: string; seconds?: number;
+  vertices?: number; faces?: number };
+/** Which forecast fills the "predicted" slots. `revision` scopes every forecast asset request. */
+export type ForecastInfo = {
+  source: ForecastSource | null;
+  revision: string | null;
+  error: string | null;
+  precomputed_available: boolean;
+  live: { revision: string; created: string | null; provenance: Provenance; surface: SurfaceStatus } | null;
+};
+/** Sent with predicted-volume and forecast-layer requests; the API answers 409 if the run changed. */
+export type ForecastScope = { forecast?: ForecastSource; revision?: string };
+
+const scopeQuery = (scope?: ForecastScope) => {
+  const params = new URLSearchParams();
+  if (scope?.forecast) params.set("forecast", scope.forecast);
+  if (scope?.revision) params.set("revision", scope.revision);
+  const query = params.toString();
+  return query ? `?${query}` : "";
 };
 
 export type MeshKind = "earlier" | "predicted" | "actual";
@@ -61,8 +85,8 @@ export type MeshMeta = {
   faces?: number;
   points?: number;
   baseline_reference: boolean;
-  provenance: { segmentation?: string; forecast_revision?: string; derived_from?: string; checkpoint_sha256?: string;
-    note?: string };
+  provenance: { source?: string; segmentation?: string; forecast_revision?: string; derived_from?: string;
+    checkpoint_sha256?: string; note?: string };
 };
 export type LayerAsset =
   | { geometry: "mesh"; buffer: ArrayBuffer }
@@ -145,15 +169,19 @@ export const api = {
   health: () => getJson<Health>("/api/health"),
   results: () => getJson<Results>("/api/results"),
   cases: () => getJson<{ cases: CaseSummary[] }>("/api/cases"),
-  detail: (id: string) => getJson<CaseDetail>(`/api/cases/${encodeURIComponent(id)}`),
+  detail: (id: string, forecast?: ForecastSource) =>
+    getJson<CaseDetail>(`/api/cases/${encodeURIComponent(id)}${scopeQuery({ forecast })}`),
   predict: (id: string) =>
-    getJson<{ status: string; volume: VolumeMeta }>(`/api/cases/${encodeURIComponent(id)}/predict`, {
+    getJson<{ status: string; revision: string; volume: VolumeMeta; surface: SurfaceStatus }>(`/api/cases/${encodeURIComponent(id)}/predict`, {
       method: "POST",
     }),
-  async layer(id: string, kind: MeshKind, layer: LayerId, signal?: AbortSignal): Promise<LayerAsset> {
+  async layer(id: string, kind: MeshKind, layer: LayerId, signal?: AbortSignal,
+    scope?: ForecastScope): Promise<LayerAsset> {
     let response: Response;
     try {
-      response = await fetch(`/api/cases/${encodeURIComponent(id)}/meshes/${kind}/${layer}`, { signal });
+      response = await fetch(
+        `/api/cases/${encodeURIComponent(id)}/meshes/${kind}/${layer}${kind === "predicted" ? scopeQuery(scope) : ""}`,
+        { signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new ApiError("network", "Cannot reach the backend.", 0);
@@ -175,10 +203,11 @@ export const api = {
     if (!response.ok) throw await failure(response);
     return response.arrayBuffer();
   },
-  async volume(id: string, kind: VolumeKind): Promise<LoadedVolume> {
+  async volume(id: string, kind: VolumeKind, scope?: ForecastScope): Promise<LoadedVolume> {
     let response: Response;
     try {
-      response = await fetch(`/api/cases/${encodeURIComponent(id)}/volumes/${kind}`);
+      response = await fetch(
+        `/api/cases/${encodeURIComponent(id)}/volumes/${kind}${kind === "predicted" ? scopeQuery(scope) : ""}`);
     } catch {
       throw new ApiError("network", "Cannot reach the backend.", 0);
     }

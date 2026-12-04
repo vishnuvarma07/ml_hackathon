@@ -2,6 +2,7 @@
 
 See docs/integration-contract.md for the case.json schema.
 """
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -154,7 +155,7 @@ class CaseStore:
             shutil.move(str(job / "forecast.npz"), partial / "forecast.npz")
             if surface.get("status") == "ok":
                 shutil.move(str(job / "lung_surface.ply"), partial / "lung_surface.ply")
-            record = {"revision": revision, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            record = {"revision": revision, "created": datetime.now().astimezone().isoformat(timespec="seconds"),
                       "provenance": provenance, "surface": surface}
             (partial / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
             os.replace(partial, runs / revision)

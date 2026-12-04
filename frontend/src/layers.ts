@@ -1,7 +1,7 @@
 // Anatomy layer catalogue, selection state and an on-demand asset cache.
 import { useEffect, useRef, useState } from "react";
 import type * as THREE from "three";
-import { api, type LayerId, type MeshKind } from "./api";
+import { api, type ForecastScope, type LayerId, type MeshKind } from "./api";
 import { type MarkerPoint, parsePly } from "./Surfaces3D";
 
 /** Same colour for a layer in every panel; scan provenance is given in text, not colour. */
@@ -33,8 +33,8 @@ export const assetKey = (role: MeshKind, layer: LayerId) => `${role}/${layer}`;
  * aborts in-flight requests, drops their results and disposes cached geometries, so layers from a
  * previous case or forecast run can never appear. Hidden layers are not fetched until wanted.
  */
-export function useLayerAssets(caseId: string | null, revision: string, wanted: [MeshKind, LayerId][]) {
-  const scopeId = `${caseId}|${revision}`;
+export function useLayerAssets(caseId: string | null, forecast: ForecastScope, wanted: [MeshKind, LayerId][]) {
+  const scopeId = `${caseId}|${forecast.forecast}|${forecast.revision}`;
   const [state, setState] = useState<{ scope: string; map: Record<string, Asset> }>({ scope: "", map: {} });
   const scope = useRef<{ id: string; controller: AbortController; cache: Record<string, Asset> } | null>(null);
 
@@ -58,7 +58,7 @@ export function useLayerAssets(caseId: string | null, revision: string, wanted: 
       if (current.cache[key]) continue;
       current.cache[key] = { status: "loading" };
       setState({ scope: current.id, map: { ...current.cache } });
-      api.layer(caseId, role, layer, current.controller.signal)
+      api.layer(caseId, role, layer, current.controller.signal, forecast)
         .then((asset): Asset => (asset.geometry === "mesh"
           ? { status: "ready", geometry: parsePly(asset.buffer) }
           : { status: "ready", points: asset.points }))

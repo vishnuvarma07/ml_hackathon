@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ApiError, api, type CaseDetail, type CaseSummary, type Health, type LayerId, type LoadedVolume,
+  ApiError, api, type CaseDetail, type ForecastScope, type ForecastSource, type CaseSummary, type Health, type LayerId, type LoadedVolume,
   type MeasuredMetrics, type MeshKind, type Results, type VolumeKind,
 } from "./api";
 import type { Cursor, Shape } from "./geometry";
@@ -34,7 +34,7 @@ export default function App() {
   const [results, setResults] = useState<Results | null>(null);
   const [resultsError, setResultsError] = useState<string | null>(null);
   const [selection, setSelection] = useState<LayerSelection>(DEFAULT_SELECTION);
-  const [forecastRevision, setForecastRevision] = useState(0);
+  const current = useRef<{ caseId: string | null; revision: string | null }>({ caseId: null, revision: null });
 
   const refreshHealth = useCallback(() => api.health().then(setHealth).catch((e) => setFatal(message(e))), []);
 
@@ -50,32 +50,60 @@ export default function App() {
       .catch((e) => setFatal(message(e)));
   }, [refreshHealth]);
 
-  const load = useCallback(async (id: string, kind: VolumeKind) => {
+  const load = useCallback(async (id: string, kind: VolumeKind, scope?: ForecastScope) => {
+    // Results that arrive after the case or the forecast run changed are dropped.
+    const stillCurrent = () => current.current.caseId === id
+      && (kind !== "predicted" || current.current.revision === (scope?.revision ?? null));
     try {
-      const volume = await api.volume(id, kind);
+      const volume = await api.volume(id, kind, scope);
+      if (!stillCurrent()) return;
       setVolumes((v) => ({ ...v, [kind]: volume }));
       setErrors((e) => ({ ...e, [kind]: undefined }));
     } catch (error) {
-      setErrors((e) => ({ ...e, [kind]: message(error) }));
+      if (stillCurrent()) setErrors((e) => ({ ...e, [kind]: message(error) }));
     }
   }, []);
+
+  const scopeOf = (d: CaseDetail | null): ForecastScope =>
+    ({ forecast: d?.forecast.source ?? undefined, revision: d?.forecast.revision ?? undefined });
+
+  /** Applies new case details; reloads the forecast volume only if the shown run changed. */
+  const applyDetail = useCallback((id: string, d: CaseDetail, reloadAll: boolean) => {
+    const revisionChanged = current.current.revision !== d.forecast.revision;
+    current.current = { caseId: id, revision: d.forecast.revision };
+    setDetail(d);
+    setErrors((e) => ({ ...(reloadAll ? {} : e), predicted: undefined, ...d.volume_errors }));
+    if (revisionChanged || reloadAll) {
+      setVolumes((v) => (reloadAll ? {} : { ...v, predicted: undefined }));
+    }
+    const kinds: VolumeKind[] = reloadAll ? ["earlier", "actual", "predicted", "lung", "covered"]
+      : revisionChanged ? ["predicted"] : [];
+    for (const kind of kinds) {
+      if (d.volumes[kind]) load(id, kind, kind === "predicted" ? scopeOf(d) : undefined);
+    }
+  }, [load]);
 
   useEffect(() => {
     if (!caseId) return;
     let cancelled = false;
+    current.current = { caseId, revision: null };
     setDetail(null); setVolumes({}); setErrors({}); setPredictError(null); setCopyForward(false);
     api.detail(caseId)
-      .then((d) => {
-        if (cancelled) return;
-        setDetail(d);
-        setErrors(d.volume_errors);
-        for (const kind of ["earlier", "actual", "predicted", "lung", "covered"] as VolumeKind[]) {
-          if (d.volumes[kind]) load(caseId, kind);
-        }
-      })
+      .then((d) => { if (!cancelled) applyDetail(caseId, d, true); })
       .catch((e) => !cancelled && setFatal(message(e)));
     return () => { cancelled = true; };
-  }, [caseId, load]);
+  }, [caseId, applyDetail]);
+
+  /** "latest" = newest live run if any, else the packaged forecast. Server state decides; no local copy. */
+  const showForecast = async (choice: "latest" | ForecastSource) => {
+    if (!caseId) return;
+    try {
+      const d = await api.detail(caseId, choice === "latest" ? undefined : choice);
+      if (current.current.caseId === caseId) applyDetail(caseId, d, false);
+    } catch (error) {
+      setPredictError(`Could not switch forecast: ${message(error)}`);
+    }
+  };
 
   useEffect(() => {
     if (caseId && copyForward && !volumes.baseline) load(caseId, "baseline");
@@ -85,11 +113,12 @@ export default function App() {
     if (!caseId) return;
     setPredicting(true); setPredictError(null);
     try {
-      await api.predict(caseId);
-      const d = await api.detail(caseId);
-      setDetail(d);
-      setForecastRevision((r) => r + 1);   // drop cached forecast anatomy from the previous run
-      await load(caseId, "predicted");
+      const id = caseId;
+      await api.predict(id);
+      const d = await api.detail(id);       // latest = the run just published
+      if (current.current.caseId === id) {
+        applyDetail(id, d, false);           // new revision: forecast volume and anatomy refetch
+      }
       setCopyForward(false);
       setHorizon("12mo");
     } catch (error) {
@@ -126,7 +155,7 @@ export default function App() {
       }
     }
   }
-  const assets = useLayerAssets(caseId, `${forecastRevision}`, wanted);
+  const assets = useLayerAssets(caseId, scopeOf(detail), wanted);
 
   const anatomyFor = (role: MeshKind, copy = false): Column["anatomy"] => {
     if (role === "predicted" && !detail?.volumes.predicted) {
@@ -199,7 +228,7 @@ export default function App() {
     : {
       key: "predicted", title: "12-month model forecast", volume: volumes.predicted ?? null,
       badge: predicting && predictedMeta ? { text: "Previous run shown while the new forecast runs", tone: "warn" }
-        : predictedMeta ? provenanceBadge(predictedMeta.provenance, detail?.synthetic)
+        : predictedMeta ? withRunTime(provenanceBadge(predictedMeta.provenance, detail?.synthetic), detail)
         : { text: "No forecast yet", tone: "muted" },
       status: predicting && !volumes.predicted ? <><span className="spinner" />Running forecast…</>
         : statusFor("predicted", model?.available ? "No forecast yet. Press “Run forecast”."
@@ -304,7 +333,24 @@ export default function App() {
           <button className={copyForward ? "on" : ""} aria-pressed={copyForward} disabled={horizon !== "12mo"}
             onClick={() => setCopyForward((v) => !v)}>Copy-forward</button>
         </Tip>
+        {detail?.forecast.live && detail.forecast.precomputed_available && (
+          <div className="group" role="group" aria-label="Forecast shown">
+            <span>Forecast</span>
+            <Tip text="The newest forecast from “Run forecast”, with a lung surface made from that same run.">
+              <button className={detail.forecast.source === "live" ? "on" : ""} aria-pressed={detail.forecast.source === "live"}
+                disabled={predicting} onClick={() => showForecast("latest")}>Latest run</button>
+            </Tip>
+            <Tip text="The forecast packaged with this case. The case scores above describe this one.">
+              <button className={detail.forecast.source === "precomputed" ? "on" : ""}
+                aria-pressed={detail.forecast.source === "precomputed"}
+                disabled={predicting} onClick={() => showForecast("precomputed")}>Packaged</button>
+            </Tip>
+          </div>
+        )}
       </section>
+      {detail?.forecast.error && (
+        <div className="banner error" role="alert">Forecast record problem: {detail.forecast.error}</div>
+      )}
 
       {detail && shape && reference ? (
         <Viewer
@@ -413,6 +459,15 @@ function Headline({ results }: { results: Results }) {
       <b className="good">{row.model}</b> vs copy-forward <b>{row.copy}</b>. {row.detail}.
     </div>
   );
+}
+
+/** Adds when the shown live run was made, so two runs are never confused. */
+function withRunTime(badge: Column["badge"], detail: CaseDetail | null): Column["badge"] {
+  const live = detail?.forecast.source === "live" ? detail.forecast.live : null;
+  if (!badge || !live?.created) return badge;
+  const time = new Date(live.created);
+  const when = Number.isNaN(time.getTime()) ? live.created : time.toLocaleTimeString();
+  return { ...badge, text: `${badge.text} · run at ${when}` };
 }
 
 function CaseScores({ metrics, synthetic, liveShown }: { metrics: MeasuredMetrics; synthetic: boolean; liveShown: boolean }) {
