@@ -1,9 +1,9 @@
-// Linked 3D lung-surface panels (three.js). All panels share ONE camera, so rotate, pan and
-// zoom stay identical. A cut plane at the CT cursor clips every surface at the same physical
-// position (LPS mm) as the linked CT slice shown under it.
+// Linked 3D anatomy panels (three.js). All panels share ONE camera, so rotate, pan and zoom
+// stay identical. A cut plane at the CT cursor clips every mesh at the same physical position
+// (LPS mm) as the linked CT slice shown under it.
 //
-// Coordinates: Kai's PLY vertices are LPS millimetres (x → patient left, y → posterior,
-// z → superior), the same frame as the CT reference grid (identity direction).
+// Coordinates: Kai's PLY vertices and marker points are LPS millimetres (x → patient left,
+// y → posterior, z → superior), the CT reference frame. Nothing is centred or normalised per mesh.
 
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
@@ -12,6 +12,16 @@ import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
 
 export type Bounds = { min: THREE.Vector3; max: THREE.Vector3 };
 export type CutAxis = 0 | 1 | 2; // physical x, y, z
+export type MarkerPoint = { xyz_mm: [number, number, number]; label: string };
+
+/** One drawable layer in one panel. Exactly one of geometry / points is set. */
+export type RenderLayer = {
+  id: string;
+  color: number;
+  opacity: number;
+  geometry?: THREE.BufferGeometry;
+  points?: MarkerPoint[];
+};
 
 export type SurfaceLink = {
   camera: THREE.PerspectiveCamera;
@@ -25,6 +35,19 @@ export function parsePly(buffer: ArrayBuffer): THREE.BufferGeometry {
   const geometry = new PLYLoader().parse(buffer);
   geometry.computeVertexNormals();
   return geometry;
+}
+
+let webglChecked: boolean | null = null;
+export function webglAvailable(): boolean {
+  if (webglChecked == null) {
+    try {
+      const canvas = document.createElement("canvas");
+      webglChecked = !!(canvas.getContext("webgl2") ?? canvas.getContext("webgl"));
+    } catch {
+      webglChecked = false;
+    }
+  }
+  return webglChecked;
 }
 
 export function useSurfaceLink(): SurfaceLink {
@@ -62,52 +85,73 @@ const DIRECTIONS: [string, THREE.Vector3][] = [
   ["A", new THREE.Vector3(0, -1, 0)], ["P", new THREE.Vector3(0, 1, 0)],
   ["I", new THREE.Vector3(0, 0, -1)], ["S", new THREE.Vector3(0, 0, 1)],
 ];
+const MARKER_RADIUS_MM = 3;
 
 type Props = {
   link: SurfaceLink;
-  geometry: THREE.BufferGeometry;
-  color: number;
+  layers: RenderLayer[];
   bounds: Bounds;
   axis: CutAxis;
   cutMm: number;
   clip: boolean;
+  label: string; // accessible name of the 3D panel
   onCutStep: (steps: number) => void; // Alt + drag / Alt + wheel moves the cut plane
+  onError: (message: string) => void; // WebGL could not start
 };
 
-export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, onCutStep }: Props) {
+type Scene = {
+  scene: THREE.Scene;
+  group: THREE.Group;
+  plane: THREE.Plane;
+  quad: THREE.Group;
+  render: () => void;
+};
+
+export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, onCutStep, onError }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const labels = useRef<(HTMLSpanElement | null)[]>([]);
-  const parts = useRef<{ material: THREE.MeshStandardMaterial; plane: THREE.Plane; quad: THREE.Group;
-    render: () => void } | null>(null);
+  const parts = useRef<Scene | null>(null);
   const stepRef = useRef(onCutStep);
   stepRef.current = onCutStep;
+  const errorRef = useRef(onError);
+  errorRef.current = onError;
 
-  // Build renderer, scene and controls once per geometry.
+  // Renderer, scene, controls and cut-plane outline: once per panel and case geometry.
   useEffect(() => {
     const element = container.current;
     if (!element) return;
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+    } catch (error) {
+      errorRef.current(`3D view unavailable: WebGL could not start (${error instanceof Error ? error.message : error}).`);
+      return;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.localClippingEnabled = true;
     renderer.setClearColor(0x05070a);
+    renderer.domElement.setAttribute("aria-label", label);
+    renderer.domElement.setAttribute("role", "img");
     element.prepend(renderer.domElement);
 
     const scene = new THREE.Scene();
     scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 0.9));
     const light = new THREE.DirectionalLight(0xffffff, 1.6);
     scene.add(light);
+    const group = new THREE.Group();
+    scene.add(group);
 
     const plane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
-    const material = new THREE.MeshStandardMaterial({ color, roughness: 0.55, metalness: 0.0,
-      side: THREE.DoubleSide, clippingPlanes: [plane] });
-    scene.add(new THREE.Mesh(geometry, material));
-
     const quad = new THREE.Group();
     const quadGeometry = new THREE.PlaneGeometry(1, 1);
-    quad.add(new THREE.Mesh(quadGeometry, new THREE.MeshBasicMaterial({ color: 0xffc800, transparent: true,
-      opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })));
-    quad.add(new THREE.LineSegments(new THREE.EdgesGeometry(quadGeometry),
-      new THREE.LineBasicMaterial({ color: 0xffc800 })));
+    const quadMaterials = [
+      new THREE.MeshBasicMaterial({ color: 0xffc800, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
+        depthWrite: false }),
+      new THREE.LineBasicMaterial({ color: 0xffc800 }),
+    ];
+    const edges = new THREE.EdgesGeometry(quadGeometry);
+    quad.add(new THREE.Mesh(quadGeometry, quadMaterials[0]));
+    quad.add(new THREE.LineSegments(edges, quadMaterials[1]));
     scene.add(quad);
 
     const controls = new OrbitControls(link.camera, renderer.domElement);
@@ -139,7 +183,7 @@ export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, 
       });
     };
     link.renders.add(render);
-    parts.current = { material, plane, quad, render };
+    parts.current = { scene, group, plane, quad, render };
 
     const onChange = () => {
       if (link.syncing) return;
@@ -176,7 +220,6 @@ export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, 
     element.addEventListener("wheel", onWheel, { capture: true, passive: false });
     const observer = new ResizeObserver(render);
     observer.observe(element);
-    render();
 
     return () => {
       observer.disconnect();
@@ -188,15 +231,50 @@ export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, 
       controls.dispose();
       link.controls.delete(controls);
       link.renders.delete(render);
-      material.dispose();
+      clearGroup(group);
+      quadMaterials.forEach((m) => m.dispose());
       quadGeometry.dispose();
+      edges.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       parts.current = null;
     };
-  }, [geometry, color, link, bounds]);
+  }, [link, bounds, label]);
 
-  // Move the cut plane and its outline; clip keeps the part on one side of it.
+  // Layers: rebuild meshes when the selection, opacity or clipping changes. Geometries belong
+  // to the parent's cache (disposed there); materials and marker spheres are owned here.
+  useEffect(() => {
+    const p = parts.current;
+    if (!p) return;
+    clearGroup(p.group);
+    const planes = clip ? [p.plane] : [];
+    for (const layer of layers) {
+      const transparent = layer.opacity < 1;
+      const material = new THREE.MeshStandardMaterial({
+        color: layer.color, roughness: 0.55, metalness: 0, side: THREE.DoubleSide,
+        clippingPlanes: planes, transparent, opacity: layer.opacity, depthWrite: !transparent,
+      });
+      if (layer.geometry) {
+        const mesh = new THREE.Mesh(layer.geometry, material);
+        mesh.renderOrder = transparent ? 2 : 1;
+        mesh.userData.ownsGeometry = false;
+        p.group.add(mesh);
+      } else if (layer.points) {
+        const sphere = new THREE.SphereGeometry(MARKER_RADIUS_MM, 16, 12);
+        for (const point of layer.points) {
+          const mesh = new THREE.Mesh(sphere, material);
+          mesh.position.set(...point.xyz_mm);
+          mesh.userData.ownsGeometry = true;
+          p.group.add(mesh);
+        }
+      } else {
+        material.dispose();
+      }
+    }
+    p.render();
+  }, [layers, clip, bounds, link, label]);
+
+  // Move the cut plane and its outline; clipping keeps the part on one side of it.
   useEffect(() => {
     const p = parts.current;
     if (!p) return;
@@ -204,7 +282,6 @@ export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, 
     const center = min.clone().add(max).multiplyScalar(0.5);
     const extent = max.clone().sub(min).multiplyScalar(1.08);
     p.quad.rotation.set(0, 0, 0);
-    p.quad.scale.set(1, 1, 1);
     if (axis === 2) {          // axial: keep everything inferior to the cut
       p.plane.set(new THREE.Vector3(0, 0, -1), cutMm);
       p.quad.position.set(center.x, center.y, cutMm);
@@ -220,16 +297,28 @@ export function SurfaceView({ link, geometry, color, bounds, axis, cutMm, clip, 
       p.quad.position.set(cutMm, center.y, center.z);
       p.quad.scale.set(extent.z, extent.y, 1);
     }
-    p.material.clippingPlanes = clip ? [p.plane] : [];
-    p.material.needsUpdate = true;
     p.render();
-  }, [axis, cutMm, clip, bounds, geometry]);
+  }, [axis, cutMm, bounds, layers, clip]);
 
   return (
     <div ref={container} className="surface-view">
       {DIRECTIONS.map(([letter], i) => (
-        <span key={letter} ref={(el) => { labels.current[i] = el; }} className="dir-label">{letter}</span>
+        <span key={letter} ref={(el) => { labels.current[i] = el; }} className="dir-label" aria-hidden="true">
+          {letter}
+        </span>
       ))}
     </div>
   );
+}
+
+function clearGroup(group: THREE.Group) {
+  const sharedSpheres = new Set<THREE.BufferGeometry>();
+  for (const child of [...group.children]) {
+    group.remove(child);
+    if (child instanceof THREE.Mesh) {
+      (child.material as THREE.Material).dispose();
+      if (child.userData.ownsGeometry) sharedSpheres.add(child.geometry);
+    }
+  }
+  sharedSpheres.forEach((g) => g.dispose());
 }

@@ -45,10 +45,28 @@ export type CaseDetail = CaseSummary & {
   measured_metrics: MeasuredMetrics;
   meshes: Partial<Record<MeshKind, MeshMeta>>;
   mesh_errors: Partial<Record<MeshKind, string>>;
+  layers: Partial<Record<MeshKind, Partial<Record<LayerId, MeshMeta>>>>;
+  layer_errors: Partial<Record<MeshKind, Partial<Record<LayerId, string>>>>;
 };
 
 export type MeshKind = "earlier" | "predicted" | "actual";
-export type MeshMeta = { vertices: number; faces: number; units: string; kind: MeshKind };
+export type LayerId = "lung_surface" | "airways" | "pulmonary_vessels" | "nodule_markers" | "ribs_spine";
+export type MeshMeta = {
+  kind: MeshKind;
+  layer: LayerId;
+  label: string;
+  geometry: "mesh" | "points";
+  units: string;
+  vertices?: number;
+  faces?: number;
+  points?: number;
+  baseline_reference: boolean;
+  provenance: { segmentation?: string; forecast_revision?: string; derived_from?: string; checkpoint_sha256?: string;
+    note?: string };
+};
+export type LayerAsset =
+  | { geometry: "mesh"; buffer: ArrayBuffer }
+  | { geometry: "points"; points: { xyz_mm: [number, number, number]; label: string }[] };
 
 export type VolumeKind = "earlier" | "predicted" | "actual" | "baseline" | "lung" | "covered";
 
@@ -132,6 +150,21 @@ export const api = {
     getJson<{ status: string; volume: VolumeMeta }>(`/api/cases/${encodeURIComponent(id)}/predict`, {
       method: "POST",
     }),
+  async layer(id: string, kind: MeshKind, layer: LayerId, signal?: AbortSignal): Promise<LayerAsset> {
+    let response: Response;
+    try {
+      response = await fetch(`/api/cases/${encodeURIComponent(id)}/meshes/${kind}/${layer}`, { signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new ApiError("network", "Cannot reach the backend.", 0);
+    }
+    if (!response.ok) throw await failure(response);
+    if ((response.headers.get("content-type") ?? "").includes("application/json")) {
+      const body = await response.json();
+      return { geometry: "points", points: body.points };
+    }
+    return { geometry: "mesh", buffer: await response.arrayBuffer() };
+  },
   async mesh(id: string, kind: MeshKind): Promise<ArrayBuffer> {
     let response: Response;
     try {

@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type * as THREE from "three";
 import {
-  ApiError, api, type CaseDetail, type CaseSummary, type Health, type LoadedVolume, type MeasuredMetrics,
-  type MeshKind, type MetricBlock, type Results, type VolumeKind,
+  ApiError, api, type CaseDetail, type CaseSummary, type Health, type LayerId, type LoadedVolume,
+  type MeasuredMetrics, type MeshKind, type Results, type VolumeKind,
 } from "./api";
 import type { Cursor, Shape } from "./geometry";
-import { parsePly } from "./Surfaces3D";
+import {
+  DEFAULT_SELECTION, LAYER_INFO, LAYER_ORDER, type LayerSelection, assetKey, hex, useLayerAssets,
+} from "./layers";
+import type { RenderLayer } from "./Surfaces3D";
+import { Tip } from "./Tip";
 import { type Column, Viewer, provenanceBadge } from "./Viewer";
 
 type Loaded = Partial<Record<VolumeKind, LoadedVolume>>;
 type Errors = Partial<Record<VolumeKind, string>>;
-type Surfaces = Partial<Record<MeshKind, THREE.BufferGeometry | "loading" | { error: string }>>;
-type Horizon = "baseline" | "3mo" | "6mo" | "12mo";
+type Horizon = "baseline" | "12mo";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const COLORS: Record<MeshKind, number> = { earlier: 0x8fb3d9, predicted: 0x7fd18b, actual: 0xd9b38f };
+const ROLE_NAME: Record<MeshKind, string> = { earlier: "baseline", predicted: "forecast", actual: "follow-up" };
 
 export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
@@ -23,7 +25,6 @@ export default function App() {
   const [detail, setDetail] = useState<CaseDetail | null>(null);
   const [volumes, setVolumes] = useState<Loaded>({});
   const [errors, setErrors] = useState<Errors>({});
-  const [surfaces, setSurfaces] = useState<Surfaces>({});
   const [fatal, setFatal] = useState<string | null>(null);
   const [copyForward, setCopyForward] = useState(false);
   const [horizon, setHorizon] = useState<Horizon>("12mo");
@@ -32,6 +33,8 @@ export default function App() {
   const [predictError, setPredictError] = useState<string | null>(null);
   const [results, setResults] = useState<Results | null>(null);
   const [resultsError, setResultsError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<LayerSelection>(DEFAULT_SELECTION);
+  const [forecastRevision, setForecastRevision] = useState(0);
 
   const refreshHealth = useCallback(() => api.health().then(setHealth).catch((e) => setFatal(message(e))), []);
 
@@ -57,41 +60,26 @@ export default function App() {
     }
   }, []);
 
-  const loadSurface = useCallback(async (id: string, kind: MeshKind) => {
-    setSurfaces((s) => ({ ...s, [kind]: "loading" }));
-    try {
-      const geometry = parsePly(await api.mesh(id, kind));
-      setSurfaces((s) => ({ ...s, [kind]: geometry }));
-    } catch (error) {
-      setSurfaces((s) => ({ ...s, [kind]: { error: message(error) } }));
-    }
-  }, []);
-
   useEffect(() => {
     if (!caseId) return;
-    setDetail(null); setVolumes({}); setErrors({}); setSurfaces({}); setPredictError(null); setCopyForward(false);
+    let cancelled = false;
+    setDetail(null); setVolumes({}); setErrors({}); setPredictError(null); setCopyForward(false);
     api.detail(caseId)
       .then((d) => {
+        if (cancelled) return;
         setDetail(d);
         setErrors(d.volume_errors);
         for (const kind of ["earlier", "actual", "predicted", "lung", "covered"] as VolumeKind[]) {
           if (d.volumes[kind]) load(caseId, kind);
         }
       })
-      .catch((e) => setFatal(message(e)));
+      .catch((e) => !cancelled && setFatal(message(e)));
+    return () => { cancelled = true; };
   }, [caseId, load]);
 
   useEffect(() => {
     if (caseId && copyForward && !volumes.baseline) load(caseId, "baseline");
   }, [caseId, copyForward, volumes.baseline, load]);
-
-  // Lung surfaces load only when the 3D view is opened.
-  useEffect(() => {
-    if (mode !== "3d" || !caseId || !detail) return;
-    for (const kind of Object.keys(detail.meshes) as MeshKind[]) {
-      if (!surfaces[kind]) loadSurface(caseId, kind);
-    }
-  }, [mode, caseId, detail, surfaces, loadSurface]);
 
   const runForecast = async () => {
     if (!caseId) return;
@@ -100,17 +88,86 @@ export default function App() {
       await api.predict(caseId);
       const d = await api.detail(caseId);
       setDetail(d);
-      setSurfaces((s) => ({ ...s, predicted: undefined }));
+      setForecastRevision((r) => r + 1);   // drop cached forecast anatomy from the previous run
       await load(caseId, "predicted");
       setCopyForward(false);
       setHorizon("12mo");
     } catch (error) {
       setPredictError(error instanceof ApiError && error.code === "model_unavailable"
-        ? error.message : `Forecast failed: ${message(error)}`);
+        ? error.message : `Forecast failed: ${message(error)}. The previous view is unchanged.`);
     } finally {
       setPredicting(false);
       refreshHealth();
     }
+  };
+
+  // ---- Columns and their anatomy roles ----
+  const middleRole: MeshKind = copyForward ? "earlier" : "predicted";
+  const roles: MeshKind[] = horizon === "12mo"
+    ? ["earlier", middleRole, ...(detail?.volumes.actual || errors.actual ? ["actual" as const] : [])]
+    : ["earlier"];
+
+  const catalogLayers = useMemo(() => {
+    const ids = new Set<LayerId>();
+    for (const source of [detail?.layers, detail?.layer_errors]) {
+      for (const byRole of Object.values(source ?? {})) Object.keys(byRole ?? {}).forEach((k) => ids.add(k as LayerId));
+    }
+    return LAYER_ORDER.filter((id) => ids.has(id));
+  }, [detail]);
+
+  const wanted: [MeshKind, LayerId][] = [];
+  if (mode === "3d" && detail) {
+    for (const role of new Set(roles)) {
+      for (const id of catalogLayers) {
+        if (role === "predicted" && !detail.volumes.predicted) continue;   // no forecast, no forecast anatomy
+        if (selection.visible[id] && detail.layers[role]?.[id]) wanted.push([role, id]);
+      }
+    }
+  }
+  const assets = useLayerAssets(caseId, `${forecastRevision}`, wanted);
+
+  const anatomyFor = (role: MeshKind, copy = false): Column["anatomy"] => {
+    if (role === "predicted" && !detail?.volumes.predicted) {
+      return { layers: [], notes: [], tag: "", empty: "No forecast for this case yet, so no forecast anatomy" };
+    }
+    const layers: RenderLayer[] = [];
+    let forecastDerived = 0;
+    const notes: React.ReactNode[] = [];
+    let loading = false;
+    for (const id of catalogLayers) {
+      if (!selection.visible[id]) continue;
+      const info = LAYER_INFO[id];
+      const meta = detail?.layers[role]?.[id];
+      if (!meta) {
+        const reason = detail?.layer_errors[role]?.[id];
+        notes.push(<span className="note-missing">{reason ?? `${info.label} unavailable for this ${ROLE_NAME[role]}`}</span>);
+        continue;
+      }
+      const asset = assets[assetKey(role, id)];
+      if (!asset || asset.status === "loading") {
+        loading = true;
+        notes.push(<><span className="spinner" />Loading {info.short.toLowerCase()}…</>);
+        continue;
+      }
+      if (asset.status === "error") { notes.push(<span className="error">{info.label}: {asset.error}</span>); continue; }
+      layers.push({ id, color: info.color, opacity: id === "lung_surface" ? selection.lungOpacity : 1,
+        geometry: asset.geometry, points: asset.points });
+      if (!meta.baseline_reference) forecastDerived += 1;
+      if (meta.baseline_reference) notes.push(`${info.label}: baseline reference, not forecast-derived`);
+      if (id === "nodule_markers") notes.push(`${meta.label}: ${asset.points?.length ?? 0} marker(s), display only`);
+    }
+    const origin = copy ? "Baseline anatomy (copy-forward assumes no change)"
+      : role === "earlier" ? "Baseline"
+      : role === "predicted" ? (forecastDerived ? "Forecast-derived" : "Baseline reference only, no forecast-derived layer")
+      : "Observed follow-up";
+    return {
+      layers,
+      notes,
+      tag: `Automatic anatomy · ${origin}${detail?.synthetic ? " · SYNTHETIC" : ""}`,
+      empty: loading ? <><span className="spinner" />Loading anatomy…</>
+        : catalogLayers.length === 0 ? "No anatomy assets for this case"
+        : "No selected layer is available for this panel",
+    };
   };
 
   const reference = detail?.reference;
@@ -124,117 +181,99 @@ export default function App() {
     errors[kind] ? <span className="error">{errors[kind]}</span>
       : detail?.volumes[kind] ? <><span className="spinner" />Loading…</> : fallback;
 
-  const surfaceFor = (kind: MeshKind): Column["surface"] => {
-    const s = surfaces[kind];
-    const geometry = s && s !== "loading" && !("error" in s) ? s : null;
-    const status = detail?.mesh_errors[kind] ? <span className="error">{detail.mesh_errors[kind]}</span>
-      : s === "loading" ? <><span className="spinner" />Loading lung surface…</>
-      : s && typeof s === "object" && "error" in s ? <span className="error">{s.error}</span>
-      : kind === "predicted" ? "No forecast lung surface for this case" : "No lung surface for this case";
-    return { geometry, status, color: COLORS[kind] };
-  };
-
   const model = health?.model;
   const predictedMeta = detail?.volumes.predicted;
   const earlier = volumes.earlier ?? null;
   const actual = volumes.actual ?? null;
   const covered = volumes.covered ?? null;
+  const errorOverlay = actual ? { error: { kind: "error" as const, ref: actual, coverage: covered } } : {};
 
   const middleColumn: Column = copyForward
     ? {
-      key: "baseline", title: "Copy-forward (no change)", volume: volumes.baseline ?? null,
+      key: "baseline", title: "Copy-forward (assumes no change)", volume: volumes.baseline ?? null,
       badge: provenanceBadge({ source: "copy_baseline" }), status: statusFor("baseline", "Loading…"),
-      overlays: actual ? { error: { kind: "error", ref: actual, coverage: covered } } : undefined,
-      surface: { geometry: null, status: "Copy-forward has the same lung surface as the earlier scan", color: 0 },
+      overlays: errorOverlay, anatomy: anatomyFor("earlier", true),
     }
     : {
-      key: "predicted", title: "12-month forecast", volume: volumes.predicted ?? null,
-      badge: predictedMeta ? provenanceBadge(predictedMeta.provenance, detail?.synthetic)
+      key: "predicted", title: "12-month model forecast", volume: volumes.predicted ?? null,
+      badge: predicting && predictedMeta ? { text: "Previous run shown while the new forecast runs", tone: "warn" }
+        : predictedMeta ? provenanceBadge(predictedMeta.provenance, detail?.synthetic)
         : { text: "No forecast yet", tone: "muted" },
-      status: predicting ? <><span className="spinner" />Running forecast…</> : statusFor("predicted",
-        model?.available ? "No forecast yet. Press “Run forecast”." : "Model unavailable — no forecast to show."),
-      overlays: {
-        ...(earlier ? { change: { kind: "change" as const, ref: earlier } } : {}),
-        ...(actual ? { error: { kind: "error" as const, ref: actual, coverage: covered } } : {}),
-      },
-      surface: surfaceFor("predicted"),
+      status: predicting && !volumes.predicted ? <><span className="spinner" />Running forecast…</>
+        : statusFor("predicted", model?.available ? "No forecast yet. Press “Run forecast”."
+          : "Model unavailable — no forecast to show."),
+      overlays: { ...(earlier ? { change: { kind: "change" as const, ref: earlier } } : {}), ...errorOverlay },
+      anatomy: anatomyFor("predicted"),
     };
 
-  const columns: Column[] = [
-    {
-      key: "earlier", title: "Earlier CT (baseline)", volume: earlier,
-      badge: { text: "Model input", tone: "muted" }, status: statusFor("earlier", "Missing"),
-      surface: surfaceFor("earlier"),
-    },
-  ];
+  const columns: Column[] = [{
+    key: "earlier", title: "Baseline CT", volume: earlier,
+    badge: { text: "Earlier scan · model input", tone: "muted" }, status: statusFor("earlier", "Missing"),
+    anatomy: anatomyFor("earlier"),
+  }];
   if (horizon === "12mo") {
     columns.push(middleColumn);
-    if (detail?.volumes.actual || errors.actual) {
+    if (roles.includes("actual")) {
       columns.push({
-        key: "actual", title: "Actual 12-month follow-up", volume: actual,
-        fov: covered,
+        key: "actual", title: "Actual follow-up CT", volume: actual, fov: covered,
         overlays: earlier ? { change: { kind: "change", ref: earlier } } : undefined,
-        badge: { text: covered ? "Rigidly aligned to earlier grid · hatched = outside its coverage"
-          : "Rigidly aligned to earlier grid", tone: "muted" },
+        badge: { text: covered ? "Recorded scan, rigidly aligned · hatched = outside its coverage"
+          : "Recorded scan, rigidly aligned to the baseline grid", tone: "muted" },
         status: statusFor("actual", "No follow-up scan for this case"),
-        surface: surfaceFor("actual"),
+        anatomy: anatomyFor("actual"),
       });
     }
   }
 
+  const layersDrawer = catalogLayers.length > 0 && (
+    <LayersDrawer layers={catalogLayers} detail={detail} roles={roles} selection={selection} onChange={setSelection} />
+  );
+
   return (
     <div className="app">
-      <header>
-        <div>
+      <header className="top">
+        <div className="brand">
           <h1>LungTwin</h1>
-          <p className="sub">Forecasting next-year chest CT from an earlier screening scan</p>
+          <span className="disclaimer">Research demo · not for clinical use</span>
         </div>
-        <div className="disclaimer">Research demo · not for clinical use</div>
+        <div className="header-controls">
+          <label className="group">
+            <span>Case</span>
+            <select value={caseId ?? ""} onChange={(e) => setCaseId(e.target.value)} disabled={!cases.length}
+              aria-describedby="case-description">
+              {cases.map((c) => (
+                <option key={c.case_id} value={c.case_id} disabled={!!c.error}>
+                  {c.label}{c.synthetic && !/synthetic/i.test(c.label) ? " · SYNTHETIC" : ""}{c.error ? " (invalid)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="group timeline" role="group" aria-label="Forecast horizon">
+            <span>Timeline</span>
+            <button className={horizon === "baseline" ? "on" : ""} aria-pressed={horizon === "baseline"}
+              onClick={() => setHorizon("baseline")}>Baseline</button>
+            <Tip text="Unavailable: no 3-month model output or evaluation exists. Nothing is interpolated.">
+              <button disabled aria-disabled="true">3 mo</button>
+            </Tip>
+            <Tip text="Unavailable: no 6-month model output or evaluation exists. Nothing is interpolated.">
+              <button disabled aria-disabled="true">6 mo</button>
+            </Tip>
+            <button className={horizon === "12mo" ? "on" : ""} aria-pressed={horizon === "12mo"}
+              onClick={() => setHorizon("12mo")}>12 mo</button>
+          </div>
+          <button className="primary" onClick={runForecast} disabled={!caseId || predicting}>
+            {predicting ? <><span className="spinner" />Running forecast…</> : "Run forecast"}
+          </button>
+          <span className={`model-status ${model?.available ? "ok" : "off"}`} role="status">
+            {model == null ? (fatal ? "Model status unknown (backend unreachable)" : "Checking model…")
+              : model.available ? `Model connected · ${model.checkpoint} on ${model.device}`
+              : `Model unavailable: ${model.reason}`}
+          </span>
+        </div>
       </header>
 
-      {fatal && <div className="banner error">{fatal}</div>}
-
-      <section className="controls">
-        <label>
-          Case{" "}
-          <select value={caseId ?? ""} onChange={(e) => setCaseId(e.target.value)} disabled={!cases.length}>
-            {cases.map((c) => (
-              <option key={c.case_id} value={c.case_id} disabled={!!c.error}>
-                {c.label}{c.error ? " (invalid)" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button className="primary" onClick={runForecast} disabled={!caseId || predicting}>
-          {predicting ? <><span className="spinner" />Running forecast…</> : "Run forecast"}
-        </button>
-        <span className={`model-status ${model?.available ? "ok" : "off"}`}>
-          {model == null ? (fatal ? "Model status unknown (backend unreachable)" : "Checking model…")
-            : model.available ? `Model connected · ${model.checkpoint} on ${model.device}`
-            : `Model unavailable: ${model.reason}`}
-        </span>
-      </section>
-
-      <section className="controls">
-        <div className="group timeline">
-          <span>Time</span>
-          <button className={horizon === "baseline" ? "on" : ""} onClick={() => setHorizon("baseline")}>Baseline</button>
-          <button disabled title="No model output or evaluation exists for 3 months">3 mo (unavailable)</button>
-          <button disabled title="No model output or evaluation exists for 6 months">6 mo (unavailable)</button>
-          <button className={horizon === "12mo" ? "on" : ""} onClick={() => setHorizon("12mo")}>12 mo</button>
-        </div>
-        <div className="group">
-          <span>View</span>
-          <button className={mode === "slices" ? "on" : ""} onClick={() => setMode("slices")}>CT slices</button>
-          <button className={mode === "3d" ? "on" : ""} onClick={() => setMode("3d")}>3D + slices</button>
-        </div>
-        <button className={copyForward ? "on" : ""} disabled={horizon !== "12mo"}
-          title="Replace the forecast with the earlier scan carried forward (the baseline)"
-          onClick={() => setCopyForward((v) => !v)}>Copy-forward</button>
-      </section>
-
-      {results && <Headline results={results} />}
-      {predictError && <div className="banner error">{predictError}</div>}
+      {fatal && <div className="banner error" role="alert">{fatal}</div>}
+      {predictError && <div className="banner error" role="alert">{predictError}</div>}
       {!cases.length && !fatal && (
         <div className="banner">No cases found. Run <code>python scripts/make_synthetic_case.py</code> in backend/.</div>
       )}
@@ -244,6 +283,26 @@ export default function App() {
           measurement.
         </div>
       )}
+      {detail?.description && <p id="case-description" className="muted case-description">{detail.description}</p>}
+
+      <div className="summary-row">
+        {results && <Headline results={results} />}
+        {detail && <CaseScores metrics={detail.measured_metrics} synthetic={detail.synthetic}
+          liveShown={predictedMeta?.provenance.source === "live_model"} />}
+      </div>
+      <HowToRead />
+
+      <section className="viewer-bar" aria-label="Viewer mode">
+        <div className="group" role="group" aria-label="View">
+          <span>View</span>
+          <button className={mode === "slices" ? "on" : ""} aria-pressed={mode === "slices"} onClick={() => setMode("slices")}>CT slices</button>
+          <button className={mode === "3d" ? "on" : ""} aria-pressed={mode === "3d"} onClick={() => setMode("3d")}>3D + slices</button>
+        </div>
+        <Tip text="Use the earlier scan as the forecast. Assumes no change.">
+          <button className={copyForward ? "on" : ""} aria-pressed={copyForward} disabled={horizon !== "12mo"}
+            onClick={() => setCopyForward((v) => !v)}>Copy-forward</button>
+        </Tip>
+      </section>
 
       {detail && shape && reference ? (
         <Viewer
@@ -254,63 +313,159 @@ export default function App() {
           initialCursor={initialCursor}
           mode={mode}
           columns={columns}
+          errorLabel={copyForward ? "Copy-forward error" : "Forecast error"}
+          errorUnavailable={detail.volumes.actual ? null : "needs an actual follow-up scan"}
+          layersDrawer={layersDrawer}
+          resetToken={caseId ?? ""}
         />
       ) : (
-        caseId && !fatal && <div className="banner">{detail ? "This case has no valid earlier scan." : "Loading case…"}</div>
+        caseId && !fatal && <div className="banner" role="status">{detail ? "This case has no valid earlier scan."
+          : <><span className="spinner" />Loading case…</>}</div>
       )}
-      {detail?.description && <p className="muted">{detail.description}</p>}
 
-      <div className="metrics-row">
-        {detail && <CaseMetrics metrics={detail.measured_metrics} synthetic={detail.synthetic} />}
-        <ResultsPanel results={results} error={resultsError} />
-      </div>
+      <EvaluationResults results={results} error={resultsError} />
     </div>
   );
 }
 
-/** One-line headline beside the views: the first (whole-lung) endpoint, quoted with its count. */
+function LayersDrawer({ layers, detail, roles, selection, onChange }: {
+  layers: LayerId[]; detail: CaseDetail | null; roles: MeshKind[]; selection: LayerSelection;
+  onChange: (s: LayerSelection) => void;
+}) {
+  const set = (id: LayerId, value: boolean) => onChange({ ...selection, visible: { ...selection.visible, [id]: value } });
+  const isolate = (id: LayerId) => onChange({
+    ...selection, visible: Object.fromEntries(LAYER_ORDER.map((l) => [l, l === id])) as LayerSelection["visible"],
+  });
+  const uniqueRoles = [...new Set(roles)];
+  return (
+    <section className="layers" aria-label="Anatomy layers">
+      <div className="layers-head">
+        <h2>Layers</h2>
+        <Tip text="Outline estimated from the CT by an automatic method. Labels under each panel say whether it is baseline, observed follow-up or forecast-derived anatomy.">
+          <span className="muted">Automatic anatomy ⓘ</span>
+        </Tip>
+        <button onClick={() => onChange(DEFAULT_SELECTION)}>Reset layers</button>
+        {!selection.visible.lung_surface && layers.includes("lung_surface") && (
+          <button onClick={() => set("lung_surface", true)}>Show lung surface</button>
+        )}
+        <label className="group">
+          <span>Lung surface opacity</span>
+          <input type="range" min={0.1} max={1} step={0.05} value={selection.lungOpacity}
+            aria-label="Lung surface opacity"
+            onChange={(e) => onChange({ ...selection, lungOpacity: Number(e.target.value) })} />
+          <span className="num">{Math.round(selection.lungOpacity * 100)}%</span>
+        </label>
+      </div>
+      <ul className="layer-list">
+        {layers.map((id) => {
+          const info = LAYER_INFO[id];
+          const where = uniqueRoles.map((role) => `${ROLE_NAME[role]} ${detail?.layers[role]?.[id] ? "✓" : "—"}`).join(" · ");
+          return (
+            <li key={id}>
+              <label className="group">
+                <input type="checkbox" checked={selection.visible[id]} onChange={(e) => set(id, e.target.checked)} />
+                <span className="swatch" style={{ background: hex(info.color) }} aria-hidden="true" />
+                {info.label}
+              </label>
+              <button onClick={() => isolate(id)} aria-label={`Isolate ${info.label}`}>Isolate</button>
+              <span className="muted">{where}</span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+const HOW_TO_READ: [string, string][] = [
+  ["Typical example", "A held-out case selected near the median model improvement over copy-forward."],
+  ["Copy-forward performed better", "A held-out case where copying the earlier scan had lower error than the model."],
+  ["Copy-forward", "Use the earlier scan as the forecast. Assumes no change."],
+  ["Change vs baseline", "Where this scan is brighter or darker than the earlier scan (signed HU, same limits in every pane)."],
+  ["Forecast error", "How far the forecast differs from the actual follow-up (absolute HU), painted only where both have data. Shown as “Copy-forward error” when the middle pane is copy-forward."],
+  ["Automatic anatomy", "Outline estimated from the CT. Each panel says whether it is Baseline, Observed follow-up or Forecast-derived anatomy; a baseline layer shown with the forecast is labeled as a baseline reference."],
+  ["Hatching", "Purple: outside a cropped volume. Brown: outside the follow-up scan's coverage. Neither is air."],
+  ["Timeline", "Only Baseline and 12 months have model outputs and evaluation. 3 and 6 months are disabled; nothing is interpolated."],
+];
+
+function HowToRead() {
+  return (
+    <details className="how">
+      <summary>How to read this</summary>
+      <dl>
+        {HOW_TO_READ.map(([term, text]) => (<div key={term}><dt>{term}</dt><dd>{text}</dd></div>))}
+      </dl>
+      <p className="muted">Research comparison tool. It makes no clinical recommendations and no statement about any
+        finding.</p>
+    </details>
+  );
+}
+
+/** One-line headline: the whole-lung endpoint, quoted with its count. */
 function Headline({ results }: { results: Results }) {
   const row = results.reported.rows[0];
   if (!row || !results.reported.verified_against_report) return null;
   return (
     <div className="headline">
-      <b>{row.endpoint}</b> ({row.metric}, {row.count}): forecast <b className="good">{row.model}</b> vs
-      copy-forward <b>{row.copy}</b> · {row.detail} · full table below
+      <b>Held-out result · {row.endpoint}</b> ({row.metric}, {row.count}, lower is better): forecast{" "}
+      <b className="good">{row.model}</b> vs copy-forward <b>{row.copy}</b>. {row.detail}.
     </div>
   );
 }
 
-function ResultsPanel({ results, error }: { results: Results | null; error: string | null }) {
-  if (error) return <div className="banner error">Could not load held-out results: {error}</div>;
+function CaseScores({ metrics, synthetic, liveShown }: { metrics: MeasuredMetrics; synthetic: boolean; liveShown: boolean }) {
+  const copy = metrics?.case.baseline_lung_mae_hu;
+  const forecast = metrics?.case.model_lung_mae_hu;
+  if (copy == null || forecast == null) {
+    return <div className="case-summary muted">This case: no saved scores. The app does not compute scores.</div>;
+  }
+  return (
+    <div className="case-summary">
+      <b>This case</b> · lung MAE, lower is better: copy-forward <b>{copy.toFixed(2)} HU</b> · forecast{" "}
+      <b className={forecast < copy ? "good" : ""}>{forecast.toFixed(2)} HU</b>
+      {forecast > copy && <> · <b>copy-forward had lower error on this case</b></>}
+      <div className="muted">
+        {synthetic ? "SYNTHETIC test values, not measurements. "
+          : `Scores for the packaged precomputed forecast (${metrics?.source}${metrics?.checkpoint ? `, ${metrics.checkpoint}` : ""}). `}
+        {liveShown && <b className="warn-text">They do not describe the live run currently shown.</b>}
+      </div>
+    </div>
+  );
+}
+
+function EvaluationResults({ results, error }: { results: Results | null; error: string | null }) {
+  if (error) return <div className="banner error" role="alert">Could not load evaluation results: {error}</div>;
   if (!results) return null;
   const r = results.reported;
   const cell = (value: string, label?: string) => (
     <><span className="num-cell">{value || "—"}</span>{label && <div className="cell-note">{label}</div>}</>);
   return (
-    <section className="results">
-      <h2>Held-out results <span className="muted">· {r.model}</span></h2>
+    <details className="results">
+      <summary>Evaluation results <span className="muted">· held-out, {r.model}, with test counts</span></summary>
       {!r.verified_against_report && (
         <div className="banner warn">These numbers could not be matched to {r.source}. Do not present them.</div>
       )}
-      <table>
-        <thead>
-          <tr><th>Endpoint</th><th>{r.columns.count}</th><th>{r.columns.copy}</th><th>{r.columns.model}</th>
-            <th>{r.columns.other}</th><th>Outcome</th></tr>
-        </thead>
-        <tbody>
-          {r.rows.map((row) => (
-            <tr key={row.endpoint}>
-              <td>{row.endpoint}<div className="cell-note">{row.metric}</div></td>
-              <td>{row.count}</td>
-              <td>{cell(row.copy, row.copy_label)}</td>
-              <td className={row.outcome === "better" ? "good" : ""}>{cell(row.model, row.model ? undefined : "not evaluated")}</td>
-              <td>{cell(row.other, row.other_label)}</td>
-              <td><span className={`outcome ${row.outcome.replace(" ", "-")}`}>{row.outcome}</span>
-                <div className="cell-note">{row.detail}</div></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Endpoint</th><th>{r.columns.count}</th><th>{r.columns.copy}</th><th>{r.columns.model}</th>
+              <th>{r.columns.other}</th><th>Outcome</th></tr>
+          </thead>
+          <tbody>
+            {r.rows.map((row) => (
+              <tr key={row.endpoint}>
+                <td>{row.endpoint}<div className="cell-note">{row.metric}</div></td>
+                <td>{row.count}</td>
+                <td>{cell(row.copy, row.copy_label)}</td>
+                <td className={row.outcome === "better" ? "good" : ""}>{cell(row.model, row.model ? undefined : "not evaluated")}</td>
+                <td>{cell(row.other, row.other_label)}</td>
+                <td><span className={`outcome ${row.outcome.replace(" ", "-")}`}>{row.outcome}</span>
+                  <div className="cell-note">{row.detail}</div></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <ul>
         {r.notes.map((n) => <li key={n}>{n}.</li>)}
         <li>Measured by {r.measured_by}; quoted from <code>{r.source}</code>. This app computes no metrics.</li>
@@ -321,39 +476,6 @@ function ResultsPanel({ results, error }: { results: Results | null; error: stri
             {results.imported.model_lung_mae_hu?.toFixed(2) ?? "—"} HU over {results.imported.patients ?? "?"} patients.</li>
         )}
       </ul>
-    </section>
-  );
-}
-
-function CaseMetrics({ metrics, synthetic }: { metrics: MeasuredMetrics; synthetic: boolean }) {
-  if (!metrics) {
-    return (
-      <section className="metrics">
-        <h2>This case</h2>
-        <p className="muted">No per-case scores for this case. They appear only when Kai's evaluation results are
-          imported. This app does not compute them.</p>
-      </section>
-    );
-  }
-  const rows: [string, keyof MetricBlock, keyof MetricBlock][] = [
-    ["Lung MAE (HU)", "baseline_lung_mae_hu", "model_lung_mae_hu"],
-    ["Full-overlap MAE (HU)", "baseline_overlap_mae_hu", "model_overlap_mae_hu"],
-  ];
-  const shown = rows.filter(([, b, m]) => metrics.case[b] != null || metrics.case[m] != null);
-  const fmt = (v?: number) => (v == null ? "—" : v.toFixed(2));
-  return (
-    <section className="metrics">
-      <h2>This case <span className="muted">· lower is better</span></h2>
-      {synthetic && <div className="banner warn">SYNTHETIC test case — these numbers are test values, not measurements.</div>}
-      <table>
-        <thead><tr><th /><th>Copy-forward</th><th>Forecast</th></tr></thead>
-        <tbody>
-          {shown.map(([label, base, mod]) => (
-            <tr key={label}><td>{label}</td><td>{fmt(metrics.case[base])}</td><td>{fmt(metrics.case[mod])}</td></tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="muted">Source: {metrics.source}{metrics.checkpoint ? ` · ${metrics.checkpoint}` : ""}.</p>
-    </section>
+    </details>
   );
 }
