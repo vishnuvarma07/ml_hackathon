@@ -24,6 +24,33 @@ ORIGIN = (-128.0, -112.0, -96.0)
 DIRECTION = np.eye(3)
 
 
+def tube(points_zyx, radius: float) -> np.ndarray:
+    """Voxels within `radius` of a polyline given in Z/Y/X voxel coordinates."""
+    grid = np.stack(np.indices(SHAPE, dtype=np.float32), axis=-1)
+    mask = np.zeros(SHAPE, dtype=bool)
+    for a, b in zip(points_zyx[:-1], points_zyx[1:]):
+        a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+        ab = b - a
+        t = np.clip(((grid - a) @ ab) / float(ab @ ab), 0, 1)
+        mask |= np.linalg.norm(grid - (a + t[..., None] * ab), axis=-1) <= radius
+    return mask
+
+
+def anatomy() -> tuple[np.ndarray, np.ndarray]:
+    """Synthetic airway tree and pulmonary vessels (masks), shared by both time points."""
+    cz, cy, cx = (n / 2 for n in SHAPE)
+    carina = (cz + 18, cy - 8, cx)
+    airways = tube([(SHAPE[0] - 1, cy - 8, cx), carina], 4.0)
+    vessels = np.zeros(SHAPE, dtype=bool)
+    for side in (-1, 1):
+        airways |= tube([carina, (cz + 6, cy - 4, cx + side * 22), (cz - 8, cy - 2, cx + side * 28)], 2.5)
+        hilum = (cz, cy, cx + side * 16)
+        for end in ((cz + 22, cy - 20, cx + side * 36), (cz - 16, cy + 14, cx + side * 36),
+                    (cz + 30, cy, cx + side * 28), (cz - 28, cy + 4, cx + side * 30)):
+            vessels |= tube([hilum, end], 1.6)
+    return airways, vessels & ~airways
+
+
 def phantom(nodule_radius_vox: float, seed: int) -> np.ndarray:
     z, y, x = np.indices(SHAPE, dtype=np.float32)
     cz, cy, cx = (n / 2 for n in SHAPE)
@@ -39,6 +66,9 @@ def phantom(nodule_radius_vox: float, seed: int) -> np.ndarray:
     spine = ((x - cx) / 7) ** 2 + ((y - cy - 33) / 7) ** 2 <= 1
     hu[spine & body] = 400
     nodule = (x - cx - 30) ** 2 + (y - cy + 6) ** 2 + (z - cz - 10) ** 2 <= nodule_radius_vox ** 2
+    airways, vessels = anatomy()
+    hu[vessels & body] = 40
+    hu[airways & body] = -1000
     hu[nodule] = 20
     rng = np.random.default_rng(seed)
     hu[body] += rng.normal(0, 12, size=int(body.sum())).astype(np.float32)
@@ -68,7 +98,8 @@ def main():
     actual = phantom(5.0, seed=2)
     _, y, x = np.indices(SHAPE, dtype=np.float32)
     inside = ((x - SHAPE[2] / 2) / 58) ** 2 + ((y - SHAPE[1] / 2) / 44) ** 2 <= 1
-    lung = (earlier < -500) & inside
+    airway_mask, vessel_mask = anatomy()
+    lung = (earlier < -500) & inside & ~airway_mask
     # Mimic a follow-up whose field of view misses the top slices: no data there.
     covered = np.ones(SHAPE, dtype=bool)
     covered[-10:] = False
@@ -106,10 +137,29 @@ def main():
         }
     # Lung surfaces for the 3D view. The synthetic case has no forecast surface on purpose:
     # its "prediction" is a labeled test crop, not a model output.
-    actual_lung = (actual < -500) & inside & covered
+    actual_lung = (actual < -500) & inside & covered & ~airway_mask
     write_surface(folder / "earlier.ply", lung)
     write_surface(folder / "actual.ply", actual_lung)
     manifest["meshes"] = {"earlier": {"file": "earlier.ply"}, "actual": {"file": "actual.ply"}}
+    # Anatomy layers. The forecast deliberately has no vessels or lung surface (missing-layer path);
+    # its airways are the baseline airways, labeled as a baseline reference.
+    write_surface(folder / "airways.ply", airway_mask & inside)
+    write_surface(folder / "vessels.ply", vessel_mask & inside)
+    write_surface(folder / "actual_vessels.ply", vessel_mask & inside & covered)
+    nodule_mm = [ORIGIN[i] + idx * SPACING[i] for i, idx in enumerate((SHAPE[2] / 2 + 30, SHAPE[1] / 2 - 6,
+                                                                         SHAPE[0] / 2 + 10))]
+    (folder / "nodules.json").write_text(json.dumps({"coordinate_frame": "LPS_mm", "points": [
+        {"xyz_mm": nodule_mm, "label": "SYNTHETIC test marker"}]}), encoding="utf-8")
+    synthetic = "synthetic phantom geometry (test only)"
+    manifest["layers"] = {
+        "earlier": {"airways": {"file": "airways.ply", "segmentation": synthetic},
+                    "pulmonary_vessels": {"file": "vessels.ply", "segmentation": synthetic},
+                    "nodule_markers": {"file": "nodules.json", "segmentation": synthetic,
+                                       "label": "Nodule markers (SYNTHETIC)"}},
+        "predicted": {"airways": {"file": "airways.ply", "segmentation": synthetic, "derived_from": "earlier"}},
+        "actual": {"airways": {"file": "airways.ply", "segmentation": synthetic},
+                   "pulmonary_vessels": {"file": "actual_vessels.ply", "segmentation": synthetic}},
+    }
     (folder / "case.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Wrote synthetic case to {folder}")
 
