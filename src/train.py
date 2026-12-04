@@ -101,6 +101,10 @@ def train(config, manifest, checkpoint, device):
              if config.get("disk_cache", False) else None)
     train_rows = [load_case(row, cache) for row in cases(manifest, "train")]
     val_rows = cases(manifest, "val")
+    eligible_validation = len(val_rows)
+    if "validation_limit" in config:
+        val_rows = sorted(val_rows, key=lambda row: hashlib.sha256(
+            f'{config["seed"]}:{row["patient_id"]}'.encode()).digest())[:config["validation_limit"]]
     full_volume = config.get("full_volume_validation", False)
     val_cache = [] if full_volume else [load_case(row) for row in val_rows]
     warm_start = config.get("warm_start")
@@ -157,6 +161,7 @@ def train(config, manifest, checkpoint, device):
             save(checkpoint.with_suffix(".progress.json"),
                  dict(best_step=best_step, config=config, history=history))
     run = dict(config=config, train_patients=len(train_rows), val_patients=len(val_rows),
+               eligible_validation_patients=eligible_validation,
                best_step=best_step, history=history, seconds=time.perf_counter() - started,
                manifest_sha256=manifest_hash)
     if device.type == "cuda":

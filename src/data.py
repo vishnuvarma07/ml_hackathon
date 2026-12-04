@@ -22,7 +22,7 @@ API = "https://nlst.cancerimagingarchive.net/nbia-api"
 CSV = "https://zenodo.org/records/16792855/files/nodule_location_globAttCRNN.csv"
 MD5 = "4aa7f52179cbe9c87e4b9dfcc2c8918b"
 LIMIT = 2 * 1024**3
-MAX_PATIENTS = 160
+MAX_PATIENTS = 1200
 
 
 def save(path, value):
@@ -223,7 +223,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "download"])
     parser.add_argument("--patients", type=int, default=6)
-    parser.add_argument("--max-gib", type=int, choices=(2, 4, 8, 12, 24, 32), default=2)
+    parser.add_argument("--max-gib", type=int, choices=(2, 4, 8, 12, 24, 32, 192), default=2)
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--approve", action="store_true")
