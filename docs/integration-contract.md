@@ -95,14 +95,18 @@ All model-specific code lives in [backend/app/model_adapter.py](../backend/app/m
    with cwd = `LUNGTWIN_ML_ROOT` (default: repo root), timeout `LUNGTWIN_MODEL_TIMEOUT` (default 600 s).
 4. On exit 0, validates `forecast.npz` (finite, geometry, on the reference grid). Otherwise it deletes
    partial output, keeps stdout/stderr in `model.log` and returns a generic error.
-5. The API stores the result as `cases/<id>/predictions/latest.npz` + `latest.json` (provenance).
+5. If the forecast covers the whole earlier grid, runs `<LUNGTWIN_PYTHON> -m src.mesh forecast.npz
+   lung_surface.ply` (Kai's `lung_mask` + marching cubes, same cwd and timeout) and validates the PLY.
+   A crop gets no surface ("covers only part of the scan"). A surface failure never fails the forecast.
+6. The API publishes the run as `cases/<id>/predictions/runs/<revision>/` and swaps the
+   `predictions/latest.json` pointer atomically (section 9).
 
 Only one prediction runs at a time. The model is **available** only if the checkpoint file exists,
 `src/model.py` exists and the configured Python can import torch, scipy, SimpleITK and pydicom.
 Otherwise every prediction request returns `503 model_unavailable`.
 
 To swap in a different model (another CLI, an in-process torch call, a crop-only model), change only
-`model_adapter.py` and keep the `Prediction(volume, provenance)` return value.
+`model_adapter.py` and keep the `Prediction(volume, provenance, job, surface)` return value.
 
 ## 5. HTTP API
 
@@ -113,11 +117,11 @@ All errors: `{"error": {"code": "...", "message": "..."}}`.
 | `GET /api/health` | `{status, disclaimer, cases, model: {available, reason \| checkpoint, device, busy}}` |
 | `GET /api/model` | model status object (as above) |
 | `GET /api/cases` | `{cases: [{case_id, label, synthetic}]}` |
-| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, meshes: {kind: meta}, mesh_errors, layers: {role: {layer: meta}}, layer_errors: {role: {layer: message}}, measured_metrics}` |
-| `GET /api/cases/{id}/meshes/{role}/{layer}` | one anatomy layer: PLY bytes, or JSON `{…meta, points}` for markers; `X-Mesh-Meta` header. `422` with "<Layer> unavailable for this <baseline\|forecast\|follow-up>" if absent or stale; `404` for unknown roles/layers |
+| `GET /api/cases/{id}` | `{case_id, label, synthetic, description, reference, volumes: {kind: meta}, volume_errors, meshes: {kind: meta}, mesh_errors, layers: {role: {layer: meta}}, layer_errors: {role: {layer: message}}, measured_metrics, forecast}`. `?forecast=live\|precomputed` picks the forecast (default: latest live run, else precomputed). `forecast` = `{source, revision, error, precomputed_available, live: {revision, created, provenance, surface} \| null}` |
+| `GET /api/cases/{id}/meshes/{role}/{layer}` | one anatomy layer: PLY bytes, or JSON `{…meta, points}` for markers; `X-Mesh-Meta` header. `422` with "<Layer> unavailable for this <baseline\|forecast\|follow-up>" if absent or stale; `404` for unknown roles/layers. For `predicted`, accepts `?forecast=&revision=`; `409 stale_revision` if that revision is no longer the selected one |
 | `GET /api/cases/{id}/meshes/{earlier\|predicted\|actual}` | the PLY file; `X-Mesh-Meta` header `{vertices, faces, units, kind}`. `422` if missing or stale, `404` for unknown kinds |
-| `GET /api/cases/{id}/volumes/{kind}` | raw bytes, little-endian, C-order Z/Y/X; `int16` HU or `uint8` mask. Metadata in the `X-Volume-Meta` JSON header |
-| `POST /api/cases/{id}/predict` | `200 {status: "complete", volume: meta}` · `503 model_unavailable` · `500 prediction_failed` · `404 not_found` |
+| `GET /api/cases/{id}/volumes/{kind}` | raw bytes, little-endian, C-order Z/Y/X; `int16` HU or `uint8` mask. Metadata in the `X-Volume-Meta` JSON header. `predicted` accepts `?forecast=&revision=` like layers (`409` if stale) |
+| `POST /api/cases/{id}/predict` | `200 {status: "complete", revision, volume: meta, surface: {status: "ok"\|"unavailable", reason?, vertices?, faces?, seconds?}}` · `503 model_unavailable` · `500 prediction_failed` · `404 not_found` |
 | `GET /api/metrics` | imported cohort metrics, or `{available: false}` |
 | `GET /api/results` | `{reported, imported}`: `reported` = held-out endpoint table quoted from `docs/ML-EXPERIMENT-STATUS.md` (via `backend/app/reported_results.json`, with `verified_against_report`); `imported` = `demo_data/metrics/cohort.json` or `null` |
 
@@ -188,3 +192,26 @@ Rules:
 - The forecast panel shows no anatomy if the case has no forecast volume.
 - Import: put a `layers.json` in the `src.package_demo` folder (format in `import_demo_package.py --help`).
   `segmentation` is required for every entry. Existing packages without it import unchanged.
+
+## 9. Live forecast runs (P1, December 4)
+
+```
+cases/<id>/predictions/
+  latest.json                    {"format": 2, "revision": "20261204T175537-4c5bb8"}
+  runs/<revision>/forecast.npz   the model output (full grid or crop)
+  runs/<revision>/lung_surface.ply   only if the surface step succeeded
+  runs/<revision>/run.json       {revision, created, provenance, surface: {status, reason?, ...}}
+```
+
+- The run folder is written as `runs/.partial-<revision>/`, renamed when complete, and only then is
+  `latest.json` replaced (temp file + `os.replace`). Readers see the old run or the new one, never a mix.
+- Inference failure publishes nothing: the previous run stays current. Surface failure publishes the
+  CT with `surface.status = "unavailable"` and the UI says **Live surface unavailable: <reason>**.
+- The live surface is served as `predicted/lung_surface` with `provenance.forecast_revision` equal to
+  the run's revision. Other forecast-derived layers in `case.json` belong to the precomputed forecast
+  and stay hidden while a live run is shown; `derived_from: "earlier"` references stay visible.
+- `?forecast=precomputed` shows the packaged forecast and its layers regardless of live runs, so the
+  benchmark comparison is always available. Case scores describe only the packaged forecast.
+- The newest 5 runs are kept. The pre-P1 `predictions/latest.npz` + `latest.json` pair is still read
+  (revision `legacy`, no surface).
+

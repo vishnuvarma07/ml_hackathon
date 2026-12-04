@@ -1,6 +1,36 @@
-# LungTwin demo: status and Kai's checklist (updated December 4, 2026, evening)
+# LungTwin demo: status and Kai's checklist (updated December 4, 2026, night)
 
 Demo day: **December 7**. Research prototype, not a clinical tool.
+
+## P1 from VISHNU-APP-IMPLEMENTATION.md: done on branch `product/live-surface`
+
+After **Run forecast**, the backend runs your `python -m src.mesh` on the new forecast and shows that
+surface in the forecast panel. Forecast CT, surface and provenance share one revision ID
+(contract section 9).
+
+| Brief item | Status |
+|---|---|
+| Surface from `lung_mask` + `src.mesh` on the live output, run with `LUNGTWIN_PYTHON` | Done |
+| Crop forecast: CT crop still shown, surface marked unavailable with the reason | Done |
+| Run folder per revision, atomic `latest.json` pointer; old live metadata and precomputed cases still read | Done |
+| Surface failure: new CT shown with **Live surface unavailable: …**; inference failure keeps the last view | Done |
+| Volume and mesh refresh after a run; cache keyed by case + revision; stale requests get `409` | Done |
+| "Previous run shown while the new forecast runs" while inference runs | Done |
+| **Latest run / Packaged** toggle in the viewer bar so the precomputed comparison is always one click away | Done |
+
+Checked on the Mac with the synthetic case, a stand-in model (copies the input; no torch here) and
+**your real `src/mesh.py` + `preprocess.py`**: 34,858-vertex surface in 3.9 s, shown in the forecast
+panel with the run time; a second run replaced it; breaking the mesh step showed the unavailable
+message with the new CT; Packaged showed the fixture. 13 backend tests pass; `tsc` and the build pass.
+
+**Not checked: your real checkpoint on CUDA.** On your PC, please:
+
+1. `git fetch && git checkout product/live-surface`, then start the app as before.
+2. Run forecast on the **second** real case (keep the typical one as the precomputed fallback).
+3. Check the forecast panel shows "Live forecast · cohort150.pt · … · run at <time>" and a lung surface
+   in 3D. The `run.json` in `demo_data/cases/<id>/predictions/runs/<revision>/` should show the surface
+   status and the same revision the page requested.
+4. Click **Packaged** and back to confirm both views work.
 
 ## P0 from VISHNU-APP-IMPLEMENTATION.md: done on branch `product/anatomy-layers`
 
@@ -14,7 +44,7 @@ Demo day: **December 7**. Research prototype, not a clinical tool.
 | Layer system: lung surface, airways, pulmonary vessels; slots for nodule markers (points) and ribs/spine; toggle, **Isolate**, **Reset layers**, **Show lung surface**, lung opacity; same colour per layer in every panel, provenance in text (Baseline / Observed follow-up / Forecast-derived / baseline reference); "Vessels unavailable for this forecast"-style notes | Done |
 | Shared camera, cut plane, LPS mm, no per-mesh centring; layers fetched on demand in 3D, keyed by case and forecast revision, stale requests aborted, replaced geometry disposed; WebGL failure leaves CT slices working | Done |
 | Backend layer catalog, `GET /api/cases/{id}/meshes/{role}/{layer}`, legacy `meshes` compatible, path checks, `layers.json` import with required metadata | Done (contract section 8) |
-| P1 live forecast surface | **Not started** (kept separate, as asked). Live runs still hide forecast-derived layers. |
+| P1 live forecast surface | Done on branch `product/live-surface` (see the P1 section above) |
 
 ### Checks run
 
