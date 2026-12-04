@@ -7,10 +7,10 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .cases import CaseError, CaseStore, read_points
+from .cases import CaseError, CaseStore, StaleRevision, read_points
 from .config import REPO_ROOT, load_settings
 from .model_adapter import ModelAdapter, ModelUnavailable, PredictionFailed
-from .volumes import VolumeError, encode, write_npz
+from .volumes import VolumeError, encode
 
 DISCLAIMER = "Research prototype. Not for clinical use."
 
@@ -37,6 +37,8 @@ def create_app(settings=None) -> FastAPI:
             return call()
         except CaseError as error:
             raise ApiError(404, "not_found", str(error)) from error
+        except StaleRevision as error:
+            raise ApiError(409, "stale_revision", str(error)) from error
         except VolumeError as error:
             raise ApiError(422, "volume_error", str(error)) from error
 
@@ -60,12 +62,13 @@ def create_app(settings=None) -> FastAPI:
         return {"cases": cases, "disclaimer": DISCLAIMER}
 
     @app.get("/api/cases/{case_id}")
-    def case_detail(case_id: str):
-        return guarded(lambda: store.detail(case_id))
+    def case_detail(case_id: str, forecast: str | None = None):
+        """forecast=live|precomputed picks which forecast fills the predicted slots (default: latest)."""
+        return guarded(lambda: store.detail(case_id, forecast))
 
     @app.get("/api/cases/{case_id}/volumes/{kind}")
-    def volume_bytes(case_id: str, kind: str):
-        volume, meta = guarded(lambda: store.volume(case_id, kind))
+    def volume_bytes(case_id: str, kind: str, forecast: str | None = None, revision: str | None = None):
+        volume, meta = guarded(lambda: store.volume(case_id, kind, forecast, revision))
         body, dtype = encode(volume)
         headers = {"X-Volume-Meta": json.dumps({**meta, "dtype": dtype}, separators=(",", ":")),
                    "Cache-Control": "no-store"}
@@ -79,8 +82,9 @@ def create_app(settings=None) -> FastAPI:
                                      "Cache-Control": "no-store"})
 
     @app.get("/api/cases/{case_id}/meshes/{kind}/{layer}")
-    def layer_asset(case_id: str, kind: str, layer: str):
-        file, meta = guarded(lambda: store.layer(case_id, kind, layer))
+    def layer_asset(case_id: str, kind: str, layer: str, forecast: str | None = None,
+                    revision: str | None = None):
+        file, meta = guarded(lambda: store.layer(case_id, kind, layer, forecast, revision))
         headers = {"X-Mesh-Meta": json.dumps(meta, separators=(",", ":")), "Cache-Control": "no-store"}
         if meta["geometry"] == "points":
             return JSONResponse({**meta, "points": read_points(file)}, headers=headers)
@@ -96,12 +100,13 @@ def create_app(settings=None) -> FastAPI:
             raise ApiError(503, "model_unavailable", str(error)) from error
         except PredictionFailed as error:
             raise ApiError(500, "prediction_failed", str(error)) from error
-        folder = store.directory(case_id) / "predictions"
         provenance = {**result.provenance, "input_synthetic": bool(manifest.get("synthetic"))}
-        write_npz(folder / "latest.npz", result.volume)
-        (folder / "latest.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
-        _, meta = guarded(lambda: store.volume(case_id, "predicted"))
-        return {"status": "complete", "volume": meta}
+        # The run folder is completed first, then the "latest" pointer is swapped atomically.
+        # If inference failed above, nothing was published and the previous view stays valid.
+        revision = store.publish_run(case_id, result.job, provenance, result.surface)
+        _, meta = guarded(lambda: store.volume(case_id, "predicted", "live", revision))
+        surface = {k: v for k, v in result.surface.items() if k != "segmentation"}
+        return {"status": "complete", "revision": revision, "volume": meta, "surface": surface}
 
     @app.get("/api/metrics")
     def cohort_metrics():

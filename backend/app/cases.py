@@ -3,8 +3,12 @@
 See docs/integration-contract.md for the case.json schema.
 """
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import time
+import uuid
 
 import numpy as np
 
@@ -25,11 +29,18 @@ LAYERS = {
     "nodule_markers": ("Verified nodule markers", "points"),
     "ribs_spine": ("Ribs and spine", "mesh"),
 }
+REVISION = re.compile(r"^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$")
+FORECAST_SOURCES = ("live", "precomputed")
+KEEP_RUNS = 5   # older live runs are pruned after a successful publish
 PROVENANCE_KEYS = ("segmentation", "checkpoint_sha256", "forecast_revision", "derived_from", "note")
 
 
 class CaseError(LookupError):
     """Unknown case or malformed case.json."""
+
+
+class StaleRevision(VolumeError):
+    """The client asked for a forecast revision that is no longer the selected one."""
 
 
 class CaseStore:
@@ -63,25 +74,107 @@ class CaseStore:
             raise VolumeError("Volume path must stay inside the case directory")
         return read_npz(file, ref.get("key", "hu"))
 
-    def live_prediction(self, case_id: str) -> tuple[Path, dict] | None:
-        folder = self.directory(case_id) / "predictions"
-        meta = folder / "latest.json"
-        if not meta.is_file() or not (folder / "latest.npz").is_file():
-            return None
-        return folder / "latest.npz", json.loads(meta.read_text(encoding="utf-8"))
+    def live_run(self, case_id: str) -> dict | None:
+        """The published live forecast run, or None. Raises VolumeError if the pointer is broken.
 
-    def prediction_ref(self, case_id: str) -> tuple[Volume, dict] | None:
-        """Most recent live run wins over a precomputed forecast listed in case.json."""
-        live = self.live_prediction(case_id)
-        if live:
-            return read_npz(live[0], "hu"), live[1]
-        ref = self.manifest(case_id)["volumes"].get("predicted")
-        if not ref:
+        Layout: predictions/latest.json = {"format": 2, "revision": R} pointing at
+        predictions/runs/R/{forecast.npz, lung_surface.ply?, run.json}. The run folder is complete
+        before the pointer is swapped, so readers never see a half-written run. A pre-P1
+        predictions/latest.npz + latest.json pair is still read as revision "legacy".
+        """
+        folder = self.directory(case_id) / "predictions"
+        pointer = folder / "latest.json"
+        if not pointer.is_file():
             return None
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise VolumeError("The latest live forecast record is unreadable") from error
+        if isinstance(data, dict) and data.get("format") == 2:
+            revision = data.get("revision")
+            if not isinstance(revision, str) or not REVISION.match(revision):
+                raise VolumeError("The latest live forecast record is invalid")
+            run_dir = folder / "runs" / revision
+            try:
+                run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise VolumeError("The latest live forecast run is missing or unreadable") from error
+            return {"revision": revision, "created": run.get("created"),
+                    "provenance": run.get("provenance", {}), "surface": run.get("surface", {}),
+                    "volume_file": run_dir / "forecast.npz", "surface_file": run_dir / "lung_surface.ply"}
+        if (folder / "latest.npz").is_file():
+            return {"revision": "legacy", "created": None, "provenance": data,
+                    "surface": {"status": "unavailable",
+                                "reason": "this run was made before live surfaces existed"},
+                    "volume_file": folder / "latest.npz", "surface_file": None}
+        return None
+
+    def forecast_source(self, case_id: str, requested: str | None = None) -> tuple[str | None, str | None]:
+        """(source, revision) for the forecast to show. Default: latest live run, else precomputed."""
+        if requested is not None and requested not in FORECAST_SOURCES:
+            raise CaseError(f"Unknown forecast source '{requested}'")
+        has_precomputed = bool(self.manifest(case_id)["volumes"].get("predicted"))
+        if requested == "precomputed":
+            if not has_precomputed:
+                raise VolumeError("This case has no precomputed forecast")
+            return "precomputed", "precomputed"
+        live = self.live_run(case_id)
+        if requested == "live" and not live:
+            raise VolumeError("No live forecast has been run for this case yet")
+        if live:
+            return "live", live["revision"]
+        return ("precomputed", "precomputed") if has_precomputed else (None, None)
+
+    def _check_revision(self, case_id: str, forecast: str | None, revision: str | None) -> str | None:
+        source, current = self.forecast_source(case_id, forecast)
+        if revision is not None and revision != current:
+            raise StaleRevision("That forecast run is no longer the one selected; reload the case")
+        return source
+
+    def prediction_ref(self, case_id: str, forecast: str | None = None) -> tuple[Volume, dict] | None:
+        source, revision = self.forecast_source(case_id, forecast)
+        if source == "live":
+            live = self.live_run(case_id)
+            return read_npz(live["volume_file"], "hu"), {**live["provenance"], "forecast_revision": revision}
+        if source is None:
+            return None
+        ref = self.manifest(case_id)["volumes"]["predicted"]
         provenance = {"source": "precomputed", **ref.get("provenance", {})}
         return self._ref_volume(case_id, ref), provenance
 
-    def volume(self, case_id: str, kind: str) -> tuple[Volume, dict]:
+    def publish_run(self, case_id: str, job: Path, provenance: dict, surface: dict) -> str:
+        """Moves a finished job into predictions/runs/<revision>/ and then swaps the pointer."""
+        folder = self.directory(case_id) / "predictions"
+        runs = folder / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        revision = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        partial = runs / f".partial-{revision}"
+        partial.mkdir()
+        try:
+            shutil.move(str(job / "forecast.npz"), partial / "forecast.npz")
+            if surface.get("status") == "ok":
+                shutil.move(str(job / "lung_surface.ply"), partial / "lung_surface.ply")
+            record = {"revision": revision, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                      "provenance": provenance, "surface": surface}
+            (partial / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+            os.replace(partial, runs / revision)
+        except Exception:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
+        temp = folder / f".latest-{revision}.json"
+        temp.write_text(json.dumps({"format": 2, "revision": revision}), encoding="utf-8")
+        os.replace(temp, folder / "latest.json")   # atomic: readers see the old or the new run
+        for stale in (folder / "latest.npz",):
+            stale.unlink(missing_ok=True)
+        finished = sorted((p for p in runs.iterdir() if REVISION.match(p.name)),
+                          key=lambda p: p.stat().st_mtime_ns)
+        for old in finished[:-KEEP_RUNS]:
+            if old.name != revision:
+                shutil.rmtree(old, ignore_errors=True)
+        return revision
+
+    def volume(self, case_id: str, kind: str, forecast: str | None = None,
+               revision: str | None = None) -> tuple[Volume, dict]:
         manifest = self.manifest(case_id)
         volumes, masks = manifest["volumes"], manifest.get("masks", {})
         provenance: dict = {}
@@ -92,7 +185,8 @@ class CaseStore:
                 raise VolumeError("This case has no follow-up scan")
             volume = self._ref_volume(case_id, volumes["actual"])
         elif kind == "predicted":
-            found = self.prediction_ref(case_id)
+            self._check_revision(case_id, forecast, revision)
+            found = self.prediction_ref(case_id, forecast)
             if found is None:
                 raise VolumeError("No prediction exists for this case yet")
             volume, provenance = found
@@ -128,20 +222,24 @@ class CaseStore:
                     catalog.setdefault(role, {})[layer_id] = ref
         return catalog
 
-    def layer(self, case_id: str, kind: str, layer_id: str) -> tuple[Path, dict]:
+    def layer(self, case_id: str, kind: str, layer_id: str, forecast: str | None = None,
+              revision: str | None = None) -> tuple[Path, dict]:
         """One anatomy asset (binary PLY mesh or JSON points) in LPS millimetres."""
         if kind not in MESH_KINDS:
             raise CaseError(f"Unknown scan role '{kind}'")
         if layer_id not in LAYERS:
             raise CaseError(f"Unknown layer '{layer_id}'")
         label, default_geometry = LAYERS[layer_id]
+        source = self._check_revision(case_id, forecast, revision) if kind == "predicted" else None
+        if source == "live" and layer_id == "lung_surface":
+            return self._live_surface(case_id)
         ref = self.layer_catalog(self.manifest(case_id)).get(kind, {}).get(layer_id)
         role_name = {"earlier": "baseline", "predicted": "forecast", "actual": "follow-up"}[kind]
         if not ref:
             raise VolumeError(f"{label} unavailable for this {role_name}")
         derived_from = ref.get("derived_from")
         # A live run replaces the forecast; forecast-derived assets no longer match it.
-        if kind == "predicted" and derived_from != "earlier" and self.live_prediction(case_id):
+        if source == "live" and derived_from != "earlier":
             raise VolumeError(f"The stored forecast {label.lower()} belongs to the precomputed forecast, "
                               "not the latest live run, so it is hidden")
         folder = self.directory(case_id).resolve()
@@ -164,6 +262,22 @@ class CaseStore:
                       "baseline_reference": kind == "predicted" and derived_from == "earlier",
                       "provenance": provenance}
 
+    def _live_surface(self, case_id: str) -> tuple[Path, dict]:
+        live = self.live_run(case_id)
+        surface = live["surface"]
+        file = live["surface_file"]
+        if surface.get("status") != "ok" or file is None or not file.is_file():
+            raise VolumeError(f"Live surface unavailable: {surface.get('reason', 'not produced')}")
+        if file.stat().st_size > MAX_MESH_BYTES:
+            raise VolumeError("Live surface unavailable: the file is too large")
+        provenance = {"source": "live_model", "forecast_revision": live["revision"],
+                      "segmentation": surface.get("segmentation"),
+                      "checkpoint_sha256": live["provenance"].get("checkpoint_sha256")}
+        return file, {**read_ply_header(file), "kind": "predicted", "layer": "lung_surface",
+                      "label": "Lung surface", "geometry": "mesh", "units": "LPS millimetres",
+                      "baseline_reference": False,
+                      "provenance": {k: v for k, v in provenance.items() if v is not None}}
+
     def mesh(self, case_id: str, kind: str) -> tuple[Path, dict]:
         """Legacy route: the lung_surface layer."""
         return self.layer(case_id, kind, "lung_surface")
@@ -173,24 +287,36 @@ class CaseStore:
         return {"case_id": case_id, "label": manifest.get("label", case_id),
                 "synthetic": bool(manifest.get("synthetic", False))}
 
-    def detail(self, case_id: str) -> dict:
+    def detail(self, case_id: str, forecast: str | None = None) -> dict:
         manifest = self.manifest(case_id)
         available, errors = {}, {}
+        try:
+            source, revision = self.forecast_source(case_id, forecast)
+            live = self.live_run(case_id)
+            forecast_error = None
+        except VolumeError as error:
+            source, revision, live, forecast_error = None, None, None, str(error)
         kinds = [*SCAN_KINDS, *(k for k in MASK_KINDS if k in manifest.get("masks", {}))]
         for kind in kinds:
             if kind == "actual" and "actual" not in manifest["volumes"]:
                 continue
-            if kind == "predicted" and self.prediction_ref_exists(case_id, manifest) is False:
+            if kind == "predicted" and source is None:
                 continue
             try:
-                available[kind] = self.volume(case_id, kind)[1]
+                available[kind] = self.volume(case_id, kind, forecast if kind == "predicted" else None)[1]
             except (VolumeError, OSError) as error:
                 errors[kind] = str(error)
         meshes, mesh_errors, layers, layer_errors = {}, {}, {}, {}
-        for kind, entries in self.layer_catalog(manifest).items():
+        catalog = self.layer_catalog(manifest)
+        if source == "live":
+            catalog.setdefault("predicted", {}).setdefault("lung_surface", {})
+        elif source is None:
+            catalog.pop("predicted", None)
+        for kind, entries in catalog.items():
             for layer_id in entries:
                 try:
-                    meta = self.layer(case_id, kind, layer_id)[1]
+                    meta = self.layer(case_id, kind, layer_id,
+                                      forecast if kind == "predicted" else None)[1]
                     layers.setdefault(kind, {})[layer_id] = meta
                     if layer_id == "lung_surface":
                         meshes[kind] = meta
@@ -209,10 +335,18 @@ class CaseStore:
             "volumes": available,
             "volume_errors": errors,
             "measured_metrics": manifest.get("measured_metrics"),
+            "forecast": {
+                "source": source,
+                "revision": revision,
+                "error": forecast_error,
+                "precomputed_available": bool(manifest["volumes"].get("predicted")),
+                "live": None if not live else {
+                    "revision": live["revision"], "created": live["created"],
+                    "provenance": live["provenance"],
+                    "surface": {k: v for k, v in live["surface"].items() if k != "segmentation"},
+                },
+            },
         }
-
-    def prediction_ref_exists(self, case_id: str, manifest: dict) -> bool:
-        return bool(self.live_prediction(case_id) or manifest["volumes"].get("predicted"))
 
 
 def read_ply_header(path: Path) -> dict:

@@ -8,6 +8,13 @@ Input NPZ: hu (float32 Z/Y/X), spacing_xyz, origin_xyz, direction_xyz (2 mm, LPS
 Output NPZ: same keys; hu is the forecast in HU clipped to [-1000, 400]. The output may
 be the full earlier grid or an axis-aligned crop of it (origin must sit on a voxel).
 
+After a valid forecast, the lung surface is extracted with Kai's own mesh CLI
+
+    python -m src.mesh forecast.npz lung_surface.ply
+
+so the 3D forecast view always comes from the same run as the CT. A surface failure never
+fails the forecast; it is recorded and shown as "Live surface unavailable".
+
 To connect a different model, change this file only. Everything else talks to
 `ModelAdapter.status()` and `ModelAdapter.predict()`.
 """
@@ -37,6 +44,10 @@ class PredictionFailed(RuntimeError):
 class Prediction:
     volume: Volume
     provenance: dict
+    job: Path                 # folder holding forecast.npz (and lung_surface.ply when surface ok)
+    surface: dict             # {"status": "ok"|"unavailable", "reason"?, "seconds"?, ...}
+
+SURFACE_SEGMENTATION = "Kai's src.mesh: lung_mask on the live forecast, marching cubes"
 
 
 class ModelAdapter:
@@ -111,12 +122,47 @@ class ModelAdapter:
                 "seconds": round(elapsed, 2),
                 "job": job.name,
             }
-            return Prediction(forecast, provenance)
+            surface = self._surface(earlier, forecast, output, job)
+            return Prediction(forecast, provenance, job, surface)
         except Exception:
             (job / "forecast.npz").unlink(missing_ok=True)   # never serve partial output
             raise
         finally:
             self._lock.release()
+
+
+    def _surface(self, earlier: Volume, forecast: Volume, forecast_file: Path, job: Path) -> dict:
+        """Runs Kai's mesh CLI on the forecast. Never raises; returns a status record."""
+        def unavailable(reason: str) -> dict:
+            (job / "lung_surface.ply").unlink(missing_ok=True)
+            return {"status": "unavailable", "reason": reason}
+
+        if (forecast.data.shape != earlier.data.shape
+                or not np.allclose(forecast.origin_xyz, earlier.origin_xyz, atol=1e-3)):
+            return unavailable("the forecast covers only part of the scan, so a lung surface "
+                               "from it would be cut open")
+        if not (self.settings.ml_repo_root / "src" / "mesh.py").is_file():
+            return unavailable("Kai's surface code src/mesh.py was not found")
+        target = job / "lung_surface.ply"
+        command = [self.settings.model_python, "-m", "src.mesh", str(forecast_file), str(target)]
+        started = time.perf_counter()
+        try:
+            result = subprocess.run(command, cwd=self.settings.ml_repo_root, capture_output=True,
+                                    text=True, timeout=self.settings.model_timeout_s)
+        except (OSError, subprocess.TimeoutExpired):
+            return unavailable("surface extraction did not finish in time")
+        (job / "mesh.log").write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
+        if result.returncode != 0 or not target.is_file():
+            return unavailable(f"surface extraction failed (exit {result.returncode}); see server job log")
+        from .cases import MAX_MESH_BYTES, read_ply_header   # local import avoids a cycle
+        try:
+            if target.stat().st_size > MAX_MESH_BYTES:
+                return unavailable("the extracted surface file is too large")
+            info = read_ply_header(target)
+        except (OSError, VolumeError) as error:
+            return unavailable(f"the extracted surface is invalid: {error}")
+        return {"status": "ok", "seconds": round(time.perf_counter() - started, 2),
+                "segmentation": SURFACE_SEGMENTATION, **info}
 
 
 def _sha256(path: Path) -> str:

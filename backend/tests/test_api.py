@@ -21,9 +21,25 @@ d = dict(np.load(src))
 mode = open(__file__.replace("model.py", "MODE")).read().strip()
 if mode == "fail":
     sys.exit(3)
+if mode == "full":
+    np.savez(out, hu=d["hu"].clip(-1000, 400) + 1, spacing_xyz=d["spacing_xyz"],
+             origin_xyz=d["origin_xyz"], direction_xyz=d["direction_xyz"])
+    sys.exit(0)
 hu = d["hu"][2:6, 3:7, 4:8].clip(-1000, 400) + 1
 origin = d["origin_xyz"] + np.array([4, 3, 2]) * d["spacing_xyz"]
 np.savez(out, hu=hu, spacing_xyz=d["spacing_xyz"], origin_xyz=origin, direction_xyz=d["direction_xyz"])
+'''
+
+FAKE_MESH = '''
+import sys, numpy as np
+mode = open(__file__.replace("mesh.py", "MESH_MODE")).read().strip()
+np.load(sys.argv[1])["hu"]
+if mode == "fail":
+    sys.exit(2)
+header = (b"ply\\nformat binary_little_endian 1.0\\nelement vertex 3\\nproperty float x\\n"
+          b"property float y\\nproperty float z\\nelement face 1\\n"
+          b"property list uchar int vertex_indices\\nend_header\\n")
+open(sys.argv[2], "wb").write(header + np.zeros(9, "<f4").tobytes() + bytes([3]) + np.arange(3, dtype="<i4").tobytes())
 '''
 
 
@@ -41,6 +57,8 @@ def build(tmp: Path, checkpoint=True, fake_mode="crop"):
     (ml / "src" / "__init__.py").write_text("")
     (ml / "src" / "model.py").write_text(FAKE_MODEL)
     (ml / "src" / "MODE").write_text(fake_mode)
+    (ml / "src" / "mesh.py").write_text(FAKE_MESH)
+    (ml / "src" / "MESH_MODE").write_text("ok")
     ckpt = tmp / "fake.pt"
     if checkpoint:
         ckpt.write_bytes(b"not a real checkpoint")
@@ -179,6 +197,7 @@ def test_anatomy_layers(tmp_path):
     (case / "bad.json").write_text(json.dumps({"coordinate_frame": "RAS", "points": [{"xyz_mm": [1, 2, 3]}]}))
     manifest = json.loads((case / "case.json").read_text())
     manifest["meshes"] = {"earlier": {"file": "lung.ply"}}            # legacy format
+    manifest["volumes"]["predicted"] = {"file": "e.npz"}               # a precomputed forecast
     manifest["layers"] = {
         "earlier": {"airways": {"file": "airways.ply", "segmentation": "synthetic"},
                     "nodule_markers": {"file": "nodules.json"},
@@ -214,6 +233,82 @@ def test_anatomy_layers(tmp_path):
     detail = client.get("/api/cases/c1").json()
     assert "airways" in detail["layer_errors"]["predicted"]
     assert "pulmonary_vessels" in detail["layers"]["predicted"]
+    # The fake model returns a crop, so no live surface is made, and the reason is shown.
+    assert detail["layer_errors"]["predicted"]["lung_surface"].startswith("Live surface unavailable: ")
+    # The packaged forecast's layers are still available on request.
+    packaged = client.get("/api/cases/c1?forecast=precomputed").json()
+    assert packaged["forecast"]["source"] == "precomputed"
+    assert "airways" in packaged["layers"]["predicted"]
+
+
+def test_no_forecast_hides_forecast_layers(tmp_path):
+    client = build(tmp_path)
+    case = tmp_path / "data" / "cases" / "c1"
+    _tiny_ply(case / "ref.ply")
+    manifest = json.loads((case / "case.json").read_text())
+    manifest["layers"] = {"predicted": {"airways": {"file": "ref.ply", "derived_from": "earlier"}}}
+    (case / "case.json").write_text(json.dumps(manifest))
+    detail = client.get("/api/cases/c1").json()
+    assert detail["forecast"]["source"] is None
+    assert "predicted" not in detail["layers"] and "predicted" not in detail["volumes"]
+
+
+def test_live_runs_have_revisions_and_their_own_surface(tmp_path):
+    client = build(tmp_path, fake_mode="full")
+    ml, case = tmp_path / "ml" / "src", tmp_path / "data" / "cases" / "c1"
+
+    first = client.post("/api/cases/c1/predict").json()
+    assert first["surface"]["status"] == "ok" and first["volume"]["offset_zyx"] == [0, 0, 0]
+    r1 = first["revision"]
+    detail = client.get("/api/cases/c1").json()
+    assert detail["forecast"]["source"] == "live" and detail["forecast"]["revision"] == r1
+    surface = detail["layers"]["predicted"]["lung_surface"]
+    assert surface["provenance"]["forecast_revision"] == r1
+    assert surface["provenance"]["source"] == "live_model"
+    mesh = client.get(f"/api/cases/c1/meshes/predicted/lung_surface?revision={r1}")
+    assert mesh.status_code == 200 and mesh.content.startswith(b"ply\n")
+
+    r2 = client.post("/api/cases/c1/predict").json()["revision"]
+    assert r2 != r1
+    stale = client.get(f"/api/cases/c1/volumes/predicted?revision={r1}")
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "stale_revision"
+    assert client.get(f"/api/cases/c1/meshes/predicted/lung_surface?revision={r1}").status_code == 409
+    assert client.get(f"/api/cases/c1/volumes/predicted?revision={r2}").status_code == 200
+
+    # Surface failure: the forecast is still published, the surface says why it is missing.
+    (ml / "MESH_MODE").write_text("fail")
+    r3 = client.post("/api/cases/c1/predict").json()
+    assert r3["surface"]["status"] == "unavailable" and "exit 2" in r3["surface"]["reason"]
+    failed = client.get("/api/cases/c1/meshes/predicted/lung_surface")
+    assert failed.status_code == 422
+    assert failed.json()["error"]["message"].startswith("Live surface unavailable: surface extraction failed")
+
+    # Inference failure: nothing is published; the previous run stays the current one.
+    (ml / "MODE").write_text("fail")
+    assert client.post("/api/cases/c1/predict").status_code == 500
+    assert client.get("/api/cases/c1").json()["forecast"]["revision"] == r3["revision"]
+    assert not list((case / "predictions" / "runs").glob(".partial-*"))
+
+    # Old runs are pruned; the pointer file is the only "latest" record.
+    (ml / "MODE").write_text("full")
+    for _ in range(6):
+        assert client.post("/api/cases/c1/predict").status_code == 200
+    assert len(list((case / "predictions" / "runs").iterdir())) == 5
+    assert not (case / "predictions" / "latest.npz").exists()
+
+    # No precomputed forecast in this case: asking for it is an explicit error, not a fallback.
+    assert client.get("/api/cases/c1/volumes/predicted?forecast=precomputed").status_code == 422
+    assert client.get("/api/cases/c1?forecast=bogus").status_code == 404
+
+
+def test_legacy_live_prediction_still_reads(tmp_path):
+    client = build(tmp_path)
+    folder = tmp_path / "data" / "cases" / "c1" / "predictions"
+    write_npz(folder / "latest.npz", make_volume(np.zeros(SHAPE), **GEOM))
+    (folder / "latest.json").write_text(json.dumps({"source": "live_model"}))
+    detail = client.get("/api/cases/c1").json()
+    assert detail["forecast"]["revision"] == "legacy"
+    assert detail["layer_errors"]["predicted"]["lung_surface"].startswith("Live surface unavailable")
 
 
 def test_layer_import_rejects_missing_metadata(tmp_path):
