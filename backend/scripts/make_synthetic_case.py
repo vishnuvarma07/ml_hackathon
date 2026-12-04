@@ -156,7 +156,8 @@ def main():
                     "pulmonary_vessels": {"file": "vessels.ply", "segmentation": synthetic},
                     "nodule_markers": {"file": "nodules.json", "segmentation": synthetic,
                                        "label": "Nodule markers (SYNTHETIC)"}},
-        "predicted": {"airways": {"file": "airways.ply", "segmentation": synthetic, "derived_from": "earlier"}},
+        "predicted": ({} if args.no_crop_fixture else
+                      {"airways": {"file": "airways.ply", "segmentation": synthetic, "derived_from": "earlier"}}),
         "actual": {"airways": {"file": "airways.ply", "segmentation": synthetic},
                    "pulmonary_vessels": {"file": "actual_vessels.ply", "segmentation": synthetic}},
     }
