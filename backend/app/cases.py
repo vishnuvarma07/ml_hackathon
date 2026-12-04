@@ -16,6 +16,16 @@ MASK_KINDS = ("lung", "covered")
 MESH_KINDS = ("earlier", "predicted", "actual")
 COPY_LOW, COPY_HIGH = -1000, 400   # Kai's clip range for the copy baseline and forecasts
 MAX_MESH_BYTES = 200 * 2**20
+MAX_POINTS = 500
+# Allowlisted anatomy layers: id -> (display label, default geometry). Add new ids explicitly.
+LAYERS = {
+    "lung_surface": ("Lung surface", "mesh"),
+    "airways": ("Airways", "mesh"),
+    "pulmonary_vessels": ("Pulmonary vessels", "mesh"),
+    "nodule_markers": ("Verified nodule markers", "points"),
+    "ribs_spine": ("Ribs and spine", "mesh"),
+}
+PROVENANCE_KEYS = ("segmentation", "checkpoint_sha256", "forecast_revision", "derived_from", "note")
 
 
 class CaseError(LookupError):
@@ -104,24 +114,59 @@ class CaseStore:
         reference = self._ref_volume(case_id, volumes["earlier"])
         return volume, {**describe(volume, offset_on(reference, volume, kind)), "provenance": provenance}
 
-    def mesh(self, case_id: str, kind: str) -> tuple[Path, dict]:
-        """Lung-surface PLY (binary, LPS millimetres) written by Kai's src.mesh."""
+    def layer_catalog(self, manifest: dict) -> dict[str, dict[str, dict]]:
+        """{role: {layer_id: ref}}. Legacy `meshes` entries appear as the lung_surface layer."""
+        catalog: dict[str, dict[str, dict]] = {}
+        for role, ref in manifest.get("meshes", {}).items():
+            if role in MESH_KINDS and ref:
+                catalog.setdefault(role, {})["lung_surface"] = ref
+        for role, layers in manifest.get("layers", {}).items():
+            if role not in MESH_KINDS or not isinstance(layers, dict):
+                continue
+            for layer_id, ref in layers.items():
+                if layer_id in LAYERS and isinstance(ref, dict) and ref.get("file"):
+                    catalog.setdefault(role, {})[layer_id] = ref
+        return catalog
+
+    def layer(self, case_id: str, kind: str, layer_id: str) -> tuple[Path, dict]:
+        """One anatomy asset (binary PLY mesh or JSON points) in LPS millimetres."""
         if kind not in MESH_KINDS:
-            raise CaseError(f"Unknown mesh kind '{kind}'")
-        ref = self.manifest(case_id).get("meshes", {}).get(kind)
+            raise CaseError(f"Unknown scan role '{kind}'")
+        if layer_id not in LAYERS:
+            raise CaseError(f"Unknown layer '{layer_id}'")
+        label, default_geometry = LAYERS[layer_id]
+        ref = self.layer_catalog(self.manifest(case_id)).get(kind, {}).get(layer_id)
+        role_name = {"earlier": "baseline", "predicted": "forecast", "actual": "follow-up"}[kind]
         if not ref:
-            raise VolumeError(f"This case has no {kind} lung surface")
-        if kind == "predicted" and self.live_prediction(case_id):
-            raise VolumeError("The stored forecast surface belongs to the precomputed forecast, "
+            raise VolumeError(f"{label} unavailable for this {role_name}")
+        derived_from = ref.get("derived_from")
+        # A live run replaces the forecast; forecast-derived assets no longer match it.
+        if kind == "predicted" and derived_from != "earlier" and self.live_prediction(case_id):
+            raise VolumeError(f"The stored forecast {label.lower()} belongs to the precomputed forecast, "
                               "not the latest live run, so it is hidden")
         folder = self.directory(case_id).resolve()
         file = (folder / ref["file"]).resolve()
         if folder not in file.parents or not file.is_file():
-            raise VolumeError(f"Lung surface file for {kind} not found")
+            raise VolumeError(f"{label} file for the {role_name} not found")
         if file.stat().st_size > MAX_MESH_BYTES:
-            raise VolumeError(f"Lung surface file for {kind} is too large")
-        info = read_ply_header(file)
-        return file, {**info, "kind": kind, "provenance": ref.get("provenance", {})}
+            raise VolumeError(f"{label} file for the {role_name} is too large")
+        geometry = ref.get("geometry", default_geometry)
+        if geometry == "mesh":
+            info = read_ply_header(file)
+        elif geometry == "points":
+            info = {"points": len(read_points(file))}
+        else:
+            raise VolumeError(f"Unsupported geometry type '{geometry}'")
+        provenance = {k: ref[k] for k in PROVENANCE_KEYS if ref.get(k) is not None}
+        provenance.update(ref.get("provenance", {}))
+        return file, {**info, "kind": kind, "layer": layer_id, "label": ref.get("label", label),
+                      "geometry": geometry, "units": "LPS millimetres",
+                      "baseline_reference": kind == "predicted" and derived_from == "earlier",
+                      "provenance": provenance}
+
+    def mesh(self, case_id: str, kind: str) -> tuple[Path, dict]:
+        """Legacy route: the lung_surface layer."""
+        return self.layer(case_id, kind, "lung_surface")
 
     def summary(self, case_id: str) -> dict:
         manifest = self.manifest(case_id)
@@ -141,17 +186,25 @@ class CaseStore:
                 available[kind] = self.volume(case_id, kind)[1]
             except (VolumeError, OSError) as error:
                 errors[kind] = str(error)
-        meshes, mesh_errors = {}, {}
-        for kind in manifest.get("meshes", {}):
-            try:
-                meshes[kind] = self.mesh(case_id, kind)[1]
-            except (VolumeError, CaseError, OSError) as error:
-                mesh_errors[kind] = str(error)
+        meshes, mesh_errors, layers, layer_errors = {}, {}, {}, {}
+        for kind, entries in self.layer_catalog(manifest).items():
+            for layer_id in entries:
+                try:
+                    meta = self.layer(case_id, kind, layer_id)[1]
+                    layers.setdefault(kind, {})[layer_id] = meta
+                    if layer_id == "lung_surface":
+                        meshes[kind] = meta
+                except (VolumeError, CaseError, OSError) as error:
+                    layer_errors.setdefault(kind, {})[layer_id] = str(error)
+                    if layer_id == "lung_surface":
+                        mesh_errors[kind] = str(error)
         return {
             **self.summary(case_id),
             "description": manifest.get("description", ""),
             "meshes": meshes,
             "mesh_errors": mesh_errors,
+            "layers": layers,
+            "layer_errors": layer_errors,
             "reference": available.get("earlier"),
             "volumes": available,
             "volume_errors": errors,
@@ -181,3 +234,24 @@ def read_ply_header(path: Path) -> dict:
         raise VolumeError(f"{path.name} has no vertices or faces")
     return {"vertices": counts["vertex"], "faces": counts["face"],
             "units": "LPS millimetres"}
+
+
+def read_points(path: Path) -> list[dict]:
+    """Marker JSON: {"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "..."}]}."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise VolumeError(f"{path.name} is not valid marker JSON: {error}") from error
+    if not isinstance(data, dict) or data.get("coordinate_frame") != "LPS_mm":
+        raise VolumeError(f"{path.name} must declare coordinate_frame LPS_mm")
+    points = data.get("points")
+    if not isinstance(points, list) or not 0 < len(points) <= MAX_POINTS:
+        raise VolumeError(f"{path.name} must list 1-{MAX_POINTS} points")
+    clean = []
+    for point in points:
+        xyz = point.get("xyz_mm") if isinstance(point, dict) else None
+        if (not isinstance(xyz, list) or len(xyz) != 3
+                or not all(isinstance(v, (int, float)) and np.isfinite(v) for v in xyz)):
+            raise VolumeError(f"{path.name} has a point without three finite xyz_mm values")
+        clean.append({"xyz_mm": [float(v) for v in xyz], "label": str(point.get("label", ""))[:80]})
+    return clean

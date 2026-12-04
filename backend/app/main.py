@@ -7,7 +7,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .cases import CaseError, CaseStore
+from .cases import CaseError, CaseStore, read_points
 from .config import REPO_ROOT, load_settings
 from .model_adapter import ModelAdapter, ModelUnavailable, PredictionFailed
 from .volumes import VolumeError, encode, write_npz
@@ -77,6 +77,14 @@ def create_app(settings=None) -> FastAPI:
         return FileResponse(file, media_type="application/octet-stream",
                             headers={"X-Mesh-Meta": json.dumps(meta, separators=(",", ":")),
                                      "Cache-Control": "no-store"})
+
+    @app.get("/api/cases/{case_id}/meshes/{kind}/{layer}")
+    def layer_asset(case_id: str, kind: str, layer: str):
+        file, meta = guarded(lambda: store.layer(case_id, kind, layer))
+        headers = {"X-Mesh-Meta": json.dumps(meta, separators=(",", ":")), "Cache-Control": "no-store"}
+        if meta["geometry"] == "points":
+            return JSONResponse({**meta, "points": read_points(file)}, headers=headers)
+        return FileResponse(file, media_type="application/octet-stream", headers=headers)
 
     @app.post("/api/cases/{case_id}/predict")
     def predict(case_id: str):

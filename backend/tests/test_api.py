@@ -141,6 +141,9 @@ def test_demo_package_import_and_meshes(tmp_path):
     np.savez(package / "coverage.npz", covered=np.ones(SHAPE, bool), lung=np.ones(SHAPE, bool), **geometry)
     (package / "metrics.json").write_text(json.dumps(
         {"checkpoint_sha256": "abc", "copy_lung_mae_hu": 130.0, "forecast_lung_mae_hu": 110.0}))
+    _tiny_ply(package / "earlier_airways.ply")
+    (package / "layers.json").write_text(json.dumps({"coordinate_frame": "LPS_mm", "case": "typical", "layers": [
+        {"role": "earlier", "layer": "airways", "file": "earlier_airways.ply", "segmentation": "test"}]}))
     data = tmp_path / "data"
     script = Path(__file__).resolve().parents[1] / "scripts" / "import_demo_package.py"
     env = {**__import__("os").environ, "LUNGTWIN_DATA_DIR": str(data)}
@@ -151,6 +154,8 @@ def test_demo_package_import_and_meshes(tmp_path):
     detail = client.get("/api/cases/typical").json()
     assert detail["synthetic"] is False
     assert set(detail["meshes"]) == {"earlier", "predicted", "actual"}
+    assert detail["layers"]["earlier"]["airways"]["provenance"]["segmentation"] == "test"
+    assert set(detail["layers"]["predicted"]) == {"lung_surface"}
     assert detail["volumes"]["predicted"]["provenance"]["source"] == "precomputed"
     assert detail["measured_metrics"]["case"]["model_lung_mae_hu"] == 110.0
     response = client.get("/api/cases/typical/meshes/predicted")
@@ -162,3 +167,69 @@ def test_demo_package_import_and_meshes(tmp_path):
     assert client.post("/api/cases/typical/predict").status_code == 200
     assert client.get("/api/cases/typical/meshes/predicted").status_code == 422
     assert "predicted" in client.get("/api/cases/typical").json()["mesh_errors"]
+
+
+def test_anatomy_layers(tmp_path):
+    client = build(tmp_path)
+    case = tmp_path / "data" / "cases" / "c1"
+    for name in ("lung.ply", "airways.ply", "fc_airways.ply", "ref_vessels.ply"):
+        _tiny_ply(case / name)
+    (case / "nodules.json").write_text(json.dumps(
+        {"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [1, 2, 3], "label": "N1"}]}))
+    (case / "bad.json").write_text(json.dumps({"coordinate_frame": "RAS", "points": [{"xyz_mm": [1, 2, 3]}]}))
+    manifest = json.loads((case / "case.json").read_text())
+    manifest["meshes"] = {"earlier": {"file": "lung.ply"}}            # legacy format
+    manifest["layers"] = {
+        "earlier": {"airways": {"file": "airways.ply", "segmentation": "synthetic"},
+                    "nodule_markers": {"file": "nodules.json"},
+                    "ribs_spine": {"file": "../../../etc/passwd"},  # escapes the case dir
+                    "made_up": {"file": "airways.ply"}},             # not allowlisted: ignored
+        "predicted": {"airways": {"file": "fc_airways.ply", "forecast_revision": "rev1"},
+                      "pulmonary_vessels": {"file": "ref_vessels.ply", "derived_from": "earlier"}},
+        "actual": {"nodule_markers": {"file": "bad.json"}},
+    }
+    (case / "case.json").write_text(json.dumps(manifest))
+
+    detail = client.get("/api/cases/c1").json()
+    assert detail["meshes"]["earlier"]["layer"] == "lung_surface"          # legacy still works
+    assert set(detail["layers"]["earlier"]) == {"lung_surface", "airways", "nodule_markers"}
+    assert "made_up" not in detail["layer_errors"].get("earlier", {})
+    assert "not found" in detail["layer_errors"]["earlier"]["ribs_spine"]
+    assert "LPS_mm" in detail["layer_errors"]["actual"]["nodule_markers"]
+    assert detail["layers"]["predicted"]["pulmonary_vessels"]["baseline_reference"] is True
+    assert detail["layers"]["predicted"]["airways"]["provenance"]["forecast_revision"] == "rev1"
+
+    assert client.get("/api/cases/c1/meshes/earlier").content.startswith(b"ply\n")
+    assert client.get("/api/cases/c1/meshes/earlier/airways").content.startswith(b"ply\n")
+    points = client.get("/api/cases/c1/meshes/earlier/nodule_markers").json()
+    assert points["points"] == [{"xyz_mm": [1.0, 2.0, 3.0], "label": "N1"}]
+    missing = client.get("/api/cases/c1/meshes/actual/pulmonary_vessels")
+    assert missing.status_code == 422
+    assert missing.json()["error"]["message"] == "Pulmonary vessels unavailable for this follow-up"
+    assert client.get("/api/cases/c1/meshes/earlier/made_up").status_code == 404
+    assert client.get("/api/cases/c1/meshes/bogus/airways").status_code == 404
+
+    # Live run: forecast-derived layer hidden, baseline reference kept.
+    assert client.post("/api/cases/c1/predict").status_code == 200
+    detail = client.get("/api/cases/c1").json()
+    assert "airways" in detail["layer_errors"]["predicted"]
+    assert "pulmonary_vessels" in detail["layers"]["predicted"]
+
+
+def test_layer_import_rejects_missing_metadata(tmp_path):
+    import subprocess
+    package = tmp_path / "pkg"
+    package.mkdir()
+    geometry = dict(spacing_xyz=np.array([2.0, 2, 2]), origin_xyz=np.zeros(3), direction_xyz=np.eye(3))
+    for name in ("earlier", "forecast", "actual"):
+        np.savez(package / f"{name}.npz", hu=np.zeros(SHAPE, np.float32), **geometry)
+    np.savez(package / "coverage.npz", covered=np.ones(SHAPE, bool), lung=np.ones(SHAPE, bool), **geometry)
+    (package / "metrics.json").write_text(json.dumps({"copy_lung_mae_hu": 1.0, "forecast_lung_mae_hu": 1.0}))
+    _tiny_ply(package / "fc.ply")
+    (package / "layers.json").write_text(json.dumps({"coordinate_frame": "LPS_mm", "layers": [
+        {"role": "predicted", "layer": "airways", "file": "fc.ply", "segmentation": "test"}]}))
+    script = Path(__file__).resolve().parents[1] / "scripts" / "import_demo_package.py"
+    env = {**__import__("os").environ, "LUNGTWIN_DATA_DIR": str(tmp_path / "data")}
+    result = subprocess.run([sys.executable, str(script), "--package", str(package), "--case-id", "x",
+                             "--label", "X"], env=env, capture_output=True, text=True)
+    assert result.returncode != 0 and "forecast_revision" in result.stderr
