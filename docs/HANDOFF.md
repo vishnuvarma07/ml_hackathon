@@ -137,8 +137,8 @@ docs/integration-contract.md   the contract
 demo_data/                     (git-ignored) cases, jobs, imported metrics
 ```
 
-**Branch:** all product work is merged into `main` (fast-forward, December 3). `product/viewer-api` is kept
-only as history.
+**Branch:** all product work, including P0 and P1 (December 4), is merged into `main`. There are no other
+branches; pull `main`.
 
 ## Prioritized tasks for Codex
 

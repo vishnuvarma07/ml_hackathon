@@ -2,7 +2,7 @@
 
 Demo day: **December 7**. Research prototype, not a clinical tool.
 
-## P1 from VISHNU-APP-IMPLEMENTATION.md: done on branch `product/live-surface`
+## P1 from VISHNU-APP-IMPLEMENTATION.md: done, merged into `main`
 
 After **Run forecast**, the backend runs your `python -m src.mesh` on the new forecast and shows that
 surface in the forecast panel. Forecast CT, surface and provenance share one revision ID
@@ -25,14 +25,14 @@ message with the new CT; Packaged showed the fixture. 13 backend tests pass; `ts
 
 **Not checked: your real checkpoint on CUDA.** On your PC, please:
 
-1. `git fetch && git checkout product/live-surface`, then start the app as before.
+1. `git switch main && git pull`, then start the app as before.
 2. Run forecast on the **second** real case (keep the typical one as the precomputed fallback).
 3. Check the forecast panel shows "Live forecast · cohort150.pt · … · run at <time>" and a lung surface
    in 3D. The `run.json` in `demo_data/cases/<id>/predictions/runs/<revision>/` should show the surface
    status and the same revision the page requested.
 4. Click **Packaged** and back to confirm both views work.
 
-## P0 from VISHNU-APP-IMPLEMENTATION.md: done on branch `product/anatomy-layers`
+## P0 from VISHNU-APP-IMPLEMENTATION.md: done, merged into `main`
 
 | Brief item | Status |
 |---|---|
@@ -44,7 +44,7 @@ message with the new CT; Packaged showed the fixture. 13 backend tests pass; `ts
 | Layer system: lung surface, airways, pulmonary vessels; slots for nodule markers (points) and ribs/spine; toggle, **Isolate**, **Reset layers**, **Show lung surface**, lung opacity; same colour per layer in every panel, provenance in text (Baseline / Observed follow-up / Forecast-derived / baseline reference); "Vessels unavailable for this forecast"-style notes | Done |
 | Shared camera, cut plane, LPS mm, no per-mesh centring; layers fetched on demand in 3D, keyed by case and forecast revision, stale requests aborted, replaced geometry disposed; WebGL failure leaves CT slices working | Done |
 | Backend layer catalog, `GET /api/cases/{id}/meshes/{role}/{layer}`, legacy `meshes` compatible, path checks, `layers.json` import with required metadata | Done (contract section 8) |
-| P1 live forecast surface | Done on branch `product/live-surface` (see the P1 section above) |
+| P1 live forecast surface | Done (see the P1 section above) |
 
 ### Checks run
 
@@ -74,7 +74,7 @@ Per demo case, add to the `src.package_demo` output folder:
 Then re-import:
 
 ```powershell
-git fetch; git switch product/anatomy-layers
+git switch main; git pull
 Set-Location frontend; npm install; npm run build; Set-Location ..
 .\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\typical --case-id typical --label "Typical example"
 .\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package D:\LungTwinDemo\failure --case-id failure --label "Copy-forward performed better"
