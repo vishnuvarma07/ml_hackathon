@@ -116,7 +116,9 @@ export default function App() {
   }, [detail]);
 
   const wanted: [MeshKind, LayerId][] = [];
-  if (mode === "3d" && detail) {
+  // Plan fetches only when the details belong to the selected case: right after a case switch
+  // one render still holds the previous case's catalogue.
+  if (mode === "3d" && detail && detail.case_id === caseId) {
     for (const role of new Set(roles)) {
       for (const id of catalogLayers) {
         if (role === "predicted" && !detail.volumes.predicted) continue;   // no forecast, no forecast anatomy
