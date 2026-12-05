@@ -207,7 +207,17 @@ def evaluate(protocol, model):
             reference = {name: native_points(mask, native, rigid, grid, valid)
                          for name, mask in segment(native, cached / "native").items()}
             folder = OUT / f"forecast-{i:02}"
-            volumes = {name: branch.cached_source(cached / name) for name in CONTROLS}
+            volumes = {"Copy-forward fine": earlier}
+            for name in CONTROLS[1:]:
+                image = branch.cached_source(cached / name)
+                for actual_geometry, expected in ((image.GetOrigin(), grid.GetOrigin()),
+                                                  (image.GetSpacing(), grid.GetSpacing()),
+                                                  (image.GetDirection(), grid.GetDirection())):
+                    if not np.allclose(actual_geometry, expected, atol=1e-4, rtol=0):
+                        raise ValueError(f"Frozen geometry drift: {name}")
+                # The NIfTI affine rounds away the original grid's float64 precision.
+                image.CopyInformation(grid)
+                volumes[name] = image
             volumes.update(candidate=predicted)
             volumes["Actual fine"] = target
             masks = {name: branch.masks_on(im, (cached / name if name != "candidate" else folder / name),
@@ -215,8 +225,14 @@ def evaluate(protocol, model):
             scores = {name: branch.score(im, masks[name], target, masks["Actual fine"], reference,
                                          grid, valid, center, lateral) for name, im in volumes.items()}
             for name in CONTROLS:
-                if scores[name] != archive[i][name]:
-                    raise ValueError(f"Frozen comparator drift: {name}")
+                for region, observed in scores[name].items():
+                    expected = archive[i][name][region]
+                    hu_match = (observed["mae_hu"] == expected["mae_hu"]
+                                or observed["mae_hu"] is not None and expected["mae_hu"] is not None
+                                and abs(observed["mae_hu"]-expected["mae_hu"]) < 0.01)
+                    if not hu_match or any(observed[s] != expected[s] for s in branch.STRUCTURES):
+                        raise ValueError(f"Frozen comparator drift: {name} in {region}. "
+                                         f"Observed {observed}, expected {expected}")
             row["metrics"] = scores
             branch.overlays(folder / "comparison.png", volumes, masks, grid,
                             {"lateral airway": lateral, "lateral vessels": lateral},
