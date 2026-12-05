@@ -33,6 +33,7 @@ def main():
               "only baseline CT information. The baseline centroid crop, 2 mm matching tolerance and the native "
               "follow-up automatic references followed the original scoring protocol. This is development validation.", ""]
     branch = root / "branches"
+    decision = "Full-volume testing requires a completed comparison with consistent branch gains."
     if (branch / "aggregate.json").exists():
         completed = read(branch / "patients.local.json")
         scored = [row for row in completed if "metrics" in row]
@@ -44,6 +45,12 @@ def main():
                    "vessels recall": "70%", "vessels precision": "70%"}
         methods = ("blend", "boundary", "Current annual", "Copy-forward fine")
         results = read(branch / "aggregate.json")
+        vessel = results["vessels recall"]["blend_gain"]["Copy-forward fine"]
+        hu = results["HU mae_hu"]["blend_gain"]["Copy-forward fine"]
+        if len(completed) == 8 and vessel and vessel["losses"] == 8 and hu and hu["wins"] == 8:
+            decision = ("The blend improved matched CT error versus copy-forward in all eight cases. "
+                        "Copy-forward recovered more vessel centerline points in every case. "
+                        "The blend did not pass the branch criterion for full-volume testing.")
         for key, row in results.items():
             means = row["means"]
             values = [format(means[m], ".2f" if key.startswith("HU") else ".1%")
@@ -52,6 +59,13 @@ def main():
         if scored:
             lines.append(f"\nScored runtime {sum(r['seconds'] for r in scored):.1f} seconds. "
                          f"Peak PyTorch allocation {max(r['gpu_allocated_mib'] for r in scored):.0f} MiB.")
+            lines += ["", "The actual follow-up resampled to the fine grid provides an acquisition and segmentation control "
+                      "against the automatic native reference. Its lateral recall was " + ", ".join(
+                          f"{name} {sum(values)/len(values):.1%} ({len(values)} patients)" if values else f"{name} unmeasured"
+                          for name in ("airways", "vessels")
+                          for values in [[row["metrics"]["Actual fine"]["peripheral"][name]["recall"]
+                                           for row in scored
+                                           if row["metrics"]["Actual fine"]["peripheral"][name]["recall"] is not None]]) + "."]
         lines += ["", "Paired wins, losses and intervals are in the local aggregate JSON. "
                   "Automatic anatomy masks limit interpretation. The forecast was compared in patches.", ""]
     else:
@@ -89,10 +103,10 @@ def main():
               "and 53/69 on actual scans. Stretch goal is 51% with a gain over copy-forward. The 14 later-visit reserve "
               "pairs and the 96-patient confirmation group were outside this run.", "",
               "## Full-volume readiness and next actions", "",
-              "The annual demo uses cohort150.pt. Full-volume blend inference and seam scoring require consistent "
-              "patch improvement and remain pending.", "",
+              "The annual demo uses cohort150.pt. " + decision + " The annual full-volume benchmark "
+              "on 177 patients remains the relevant comparison for coverage, HU error and lung shape.", "",
               "1. Check eligibility on a timed short-interval roster, especially treatment dates, reconstruction and label coverage.",
-              "2. Use the annual branch scores and AirRC reference to prioritize a forecast or segmentation change.",
+              "2. Review local branch alignment, then test a forecast change designed to retain baseline anatomy without erasing local changes.",
               "3. Add verified linked size measurements and adjudicated incident findings before independent confirmation.", "",
               "Run from the repository root with the LungTwin environment. Use `python -m src.audit_short_ct_catalog`, "
               "`python -m src.validate_branch_blend`, `python -m src.validate_airrc`, "
