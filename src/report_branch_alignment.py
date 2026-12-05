@@ -15,8 +15,9 @@ from src.validate_branch_alignment import OUT
 from src.validate_branch_blend import ROOT as BASE
 
 
-def examples(rows):
-    validation = read(OUT / "protocol.json")["validation"]
+def examples(rows, *, validation=None, matched_control=None):
+    if validation is None:
+        validation = read(OUT / "protocol.json")["validation"]
     for row in rows:
         if "metrics" not in row:
             continue
@@ -25,7 +26,10 @@ def examples(rows):
         new = OUT / f"forecast-{index:02}"
         if (new / "branch-examples.png").is_file():
             continue
-        cache = {"Boundary forecast": old / "boundary", "Candidate": new / "candidate",
+        control_label = "Matched control" if matched_control is not None else "Boundary forecast"
+        control_cache = (matched_control / f"forecast-{index:02}" / "candidate"
+                         if matched_control is not None else old / "boundary")
+        cache = {control_label: control_cache, "Candidate": new / "candidate",
                  "Actual follow-up": old / "Actual fine"}
         labels = {"airways": ("lung_airways",), "vessels": ("lung_arteries", "lung_veins")}
         images = {n: branch.cached_source(p) for n, p in cache.items()}
@@ -43,7 +47,7 @@ def examples(rows):
                 points[key] = np.argwhere(skeletonize(masks[key]))
             reference = points["Actual follow-up"]
             candidate = points["Candidate"]
-            control = points["Boundary forecast"]
+            control = points[control_label]
             def distance(a, b):
                 return cKDTree(b*spacing).query(a*spacing)[0] if len(b) else np.full(len(a), np.inf)
             rc = distance(reference, candidate)

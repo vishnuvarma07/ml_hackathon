@@ -93,16 +93,16 @@ def prepare(protocol):
         print(f"Training masks {i}/{len(training)}: {'ready' if eligible else 'excluded'}", flush=True)
 
 
-def fit(protocol):
-    path = OUT / "checkpoint.pt"
-    stats = OUT / "training.json"
+def fit(protocol, *, output=OUT, cache=OUT, preservation_weight=WEIGHT):
+    path = output / "checkpoint.pt"
+    stats = output / "training.json"
     if stats.exists():
         if branch.digest(path) != read(stats)["checkpoint_sha256"]:
             raise ValueError("Checkpoint changed on resume")
         return load_model(path, resolution.DEVICE)
     rows = []
     for i in range(1, len(protocol["train"])+1):
-        folder = OUT / f"train-{i:02}"
+        folder = cache / f"train-{i:02}"
         qc = read(folder / "qc.json")
         if qc["eligible"]:
             source = folder / "arrays.npz"
@@ -120,7 +120,10 @@ def fit(protocol):
         x, y, stable, weight = [torch.from_numpy(a)[None,None].to(resolution.DEVICE) for a in row]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             pred = model(x).float()
-        return ((pred-y).abs()*weight).sum()/weight.sum() + WEIGHT*((pred-x).abs()*stable).sum()/stable.sum()
+        hu = ((pred-y).abs()*weight).sum()/weight.sum()
+        if preservation_weight == 0:
+            return hu
+        return hu + preservation_weight*((pred-x).abs()*stable).sum()/stable.sum()
     smoke = loss(rows[0])
     smoke.backward()
     if not torch.isfinite(smoke) or any(p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters()):
