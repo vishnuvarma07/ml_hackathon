@@ -19,7 +19,7 @@ forecast centerline. The audit selected the middle eligible point by
 physical superior-inferior coordinate in each case. It compared aligned
 copy-forward, forecast and follow-up CT in axial and coronal planes with
 the same display window. Existing automatic masks defined the misses.
-There were 762 eligible points, with 8 visually reviewed and 0 cases excluded.
+There were 862 eligible points, with 8 visually reviewed and 0 cases excluded.
 
 Visible means the CT still shows a traceable vessel while the automatic
 2 mm centerline match failed. This includes segmentation or centerline
