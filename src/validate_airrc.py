@@ -76,7 +76,7 @@ def select():
     print(f"Verified {len(selected)} exact matches within the download cap. Selected {plan['catalog_bytes']} bytes.", flush=True)
 
 
-def score():
+def score(native_first=False):
     plan = read(OUT / "plan.local.json")
     uid = plan["series_uid"]
     folder = RAW / "pilot-ct"
@@ -110,9 +110,21 @@ def score():
     if np.any(labels > 4) or np.mean(coverage[labels > 0]) < 0.99:
         raise ValueError("Reference label values or overlap are invalid")
     started = monotonic()
+    result_path = OUT / ("native-result.json" if native_first else "result.json")
+    previous = read(result_path) if result_path.exists() else {}
     torch.cuda.reset_peak_memory_stats()
-    predicted = segment(grid, OUT / "total-segmentator")
+    if native_first:
+        native_masks = segment(ct, OUT / "total-segmentator-native")
+        predicted = {}
+        for name, mask in native_masks.items():
+            image = sitk.GetImageFromArray(mask.astype(np.uint8))
+            image.CopyInformation(ct)
+            aligned = sitk.Resample(image, label, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
+            predicted[name] = sitk.GetArrayFromImage(aligned) > 0
+    else:
+        predicted = segment(grid, OUT / "total-segmentator")
     result = {}
+    center = grid.TransformContinuousIndexToPhysicalPoint(tuple((np.array(grid.GetSize())-1)/2))[0]
     fig, axes = plt.subplots(1, 2, figsize=(10, 5))
     for ax, (name, codes) in zip(axes, names.items()):
         ref = np.isin(labels, codes) & coverage
@@ -120,8 +132,16 @@ def score():
         if not ref.any() or not estimate.any():
             raise ValueError(f"Empty mask for {name}")
         a, b = (physical(grid, np.argwhere(skeletonize(mask))) for mask in (ref, estimate))
-        result[name] = dict(recall=float((cKDTree(b).query(a)[0] <= 2).mean()),
-                            precision=float((cKDTree(a).query(b)[0] <= 2).mean()),
+        recall = cKDTree(b).query(a)[0] <= 2
+        precision = cKDTree(a).query(b)[0] <= 2
+        lateral_a = np.abs(a[:, 0]-center) >= 35.
+        lateral_b = np.abs(b[:, 0]-center) >= 35.
+        result[name] = dict(recall=float(recall.mean()),
+                            precision=float(precision.mean()),
+                            lateral_recall=float(recall[lateral_a].mean()) if lateral_a.any() else None,
+                            lateral_precision=float(precision[lateral_b].mean()) if lateral_b.any() else None,
+                            reference_lateral_points=int(lateral_a.sum()),
+                            predicted_lateral_points=int(lateral_b.sum()),
                             dice=float(2*(ref & estimate).sum() / (ref.sum() + estimate.sum())))
         z = int(np.argmax(ref.sum(axis=(1, 2))))
         ax.imshow(sitk.GetArrayViewFromImage(grid)[z], cmap="gray", vmin=-1000, vmax=200)
@@ -130,17 +150,22 @@ def score():
             ax.contour(estimate[z], levels=[.5], colors="orange", linewidths=.75)
         ax.set_title(name)
         ax.axis("off")
-    fig.savefig(OUT / "overlay.png", dpi=140)
+    fig.suptitle("AirRC reference (cyan) and TotalSegmentator (orange)")
+    fig.savefig(OUT / ("native-overlay.png" if native_first else "overlay.png"), dpi=140)
     plt.close(fig)
     summary = dict(cases=1, reference_sha256=sha256(mask_path.read_bytes()).hexdigest(),
                    source_spacing=ct.GetSpacing(), reference_spacing=label.GetSpacing(), results=result,
-                   seconds=monotonic()-started, peak_vram_mib=torch.cuda.max_memory_allocated()/2**20)
-    save(OUT / "result.json", summary)
+                   segmentation_grid="native" if native_first else "reference 1 mm",
+                   seconds=previous.get("seconds", monotonic()-started),
+                   peak_vram_mib=previous.get("peak_vram_mib", torch.cuda.max_memory_allocated()/2**20))
+    save(result_path, summary)
     print(summary, flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--score", action="store_true")
+    parser.add_argument("--native", action="store_true", help="Segment at native spacing before label-grid comparison")
+    args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    score() if parser.parse_args().score else select()
+    score(args.native) if args.score else select()
