@@ -14,9 +14,20 @@ def main():
         if "candidate_pairs" in row:
             lines.append(f"| {row['collection']} | {row['ct_series']} | {row['candidate_people']} | {row['candidate_pairs']} |")
     lines += ["", "The above are date and description matches. Treatment history, full thoracic coverage and paired "
-              "screening nodule references remain unverified. The public CSTL 5 mm annotation archive provides series "
-              "IDs, coordinates and diameter. It provides no date or interval field. Three-month forecast and copy-forward "
-              "scores are pending a usable cohort. This run transferred no short-interval CTs.", "",
+              "screening nodule references remain unverified. Requiring both CMB-LCA descriptions to identify "
+              "chest or lung and excluding PET descriptions leaves 50 candidates across 24 patients. The public CSTL "
+              "5 mm annotation archive provides series IDs, coordinates and diameter. It provides no date or interval "
+              "field. Screening forecast metrics are pending a usable cohort.", ""]
+    if (root / "short-pilot-result.json").exists():
+        pilot = read(root / "short-pilot-result.json")
+        lines += [f"One CMB-LCA axial CT pair had a verified {pilot['days']:.0f}-day DICOM interval, "
+                  f"{pilot['mask_coverage']:.1%} coverage and {pilot['copy_lung_mae_hu']:.2f} HU copy-forward error. "
+                  "This measured acquisition and registration feasibility in one cancer patient with unknown treatment.", ""]
+        if "airways" in pilot and "vessels" in pilot:
+            lines += [f"The automatic masks on the two scans had {pilot['airways']['recall']:.1%} airway and "
+                      f"{pilot['vessels']['recall']:.1%} vessel centerline recall within 2 mm after rigid registration. "
+                      "These figures reflect a mixture of registration, scan acquisition, anatomy change and segmentation.", ""]
+    lines += [
               "## Annual airway and vessel validation", "",
               "The candidate retained 50% of the fine-grid boundary checkpoint's predicted CT change. It used "
               "only baseline CT information. The baseline centroid crop, 2 mm matching tolerance and the native "
@@ -53,9 +64,17 @@ def main():
               "was 74,224,060 bytes. [Reference release](https://doi.org/10.6084/m9.figshare.26878867)", ""]
     if reference.exists():
         data = read(reference)
-        lines.extend(["| Structure | 2 mm centerline recall | Precision | Dice |", "|---|---:|---:|---:|"])
-        for name, metric in data["results"].items():
-            lines.append(f"| {name} | {metric['recall']:.1%} | {metric['precision']:.1%} | {metric['dice']:.1%} |")
+        lines.extend(["| Segmentation grid | Structure | Overall recall | Precision | Dice | Lateral recall | Lateral precision |",
+                      "|---|---|---:|---:|---:|---:|---:|"])
+        native = root / "airrc/native-result.json"
+        grids = [("1 mm label grid", data)]
+        if native.exists():
+            grids.append(("Native", read(native)))
+        for grid, result in grids:
+            for name, metric in result["results"].items():
+                fields = ("recall", "precision", "dice", "lateral_recall", "lateral_precision")
+                cells = [f"{metric[key]:.1%}" if metric.get(key) is not None else "—" for key in fields]
+                lines.append(f"| {grid} | {name} | {' | '.join(cells)} |")
         lines += ["", "One recorded CT, scored across valid coverage. Segmenter training overlap is unknown. "
                   "The local overlay illustrates alignment and differences in the masks.", ""]
     else:
