@@ -178,7 +178,7 @@ Optional `case.json` key, indexed by scan role and an **allowlisted** layer id:
 | `lung_surface` | PLY mesh | Legacy `meshes` entries appear as this layer; no repackaging needed |
 | `airways` | PLY mesh | |
 | `pulmonary_vessels` | PLY mesh | Separate artery/vein ids only when Kai supplies reviewed separate labels |
-| `nodule_markers` | JSON points | `{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "..."}]}`, 1–500 points, drawn as 3 mm spheres, display only |
+| `nodule_markers` | JSON points | `{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "...", "finding_id": "F1"}]}`, 1–500 points, drawn as 3 mm spheres, display only. `finding_id` is optional (letters, digits, `_ . -`, unique per file); the same id in the `earlier` and `actual` files links one finding (section 10) |
 | `ribs_spine` | PLY mesh | Optional slot |
 
 Rules:
@@ -214,4 +214,30 @@ cases/<id>/predictions/
   benchmark comparison is always available. Case scores describe only the packaged forecast.
 - The newest 5 runs are kept. The pre-P1 `predictions/latest.npz` + `latest.json` pair is still read
   (revision `legacy`, no surface).
+
+## 10. Nodule finding navigation (December 6)
+
+Implements section 1 of [NODULE-VIEWER-HANDOFF.md](NODULE-VIEWER-HANDOFF.md).
+
+- **Findings** come from the `earlier` and `actual` `nodule_markers` layers. Markers with the same
+  `finding_id` are one linked finding; markers without one are single-scan findings and are never
+  paired by position. The follow-up marker must already be registered into the baseline grid and is
+  labeled "observed". Forecast markers are not used, and no marker is ever sent with a forecast request
+  (the model input is the earlier CT and its geometry only; tested).
+- **Jump to baseline nodule / Jump to actual nodule** move the shared cursor, so every panel shows the
+  same physical slice (**Shared location**; there is no per-panel centring mode).
+- **Voxel index:** `inverse(direction) · (p − origin) ÷ spacing` (X/Y/Z), rounded once, then reordered
+  to the viewer's Z/Y/X. Out-of-grid points are never snapped. The follow-up jump also requires the
+  `covered` mask at that voxel when the case has one. A missing, out-of-grid or uncovered marker
+  disables its button and the tooltip gives the reason.
+- **Signed off-plane distance** is measured along the physical normal of the active plane (the direction
+  column of its voxel axis) from the current slice point. With identity direction: axial `+` = superior
+  (+Z), coronal `+` = posterior (+Y), sagittal `+` = patient left (+X). Within half a voxel = on the
+  slice (solid ring); otherwise a dashed projected ring, with the distance for the selected finding.
+- **Direction:** volume metadata now includes `direction_xyz` (columns = voxel-axis directions). The math
+  supports any orthonormal direction (flipped and oblique fixtures are tested), but this release enables
+  jumps, distances and slice markers **only for the identity matrix**; otherwise the bar says they are off.
+- Tests: `frontend/tests/findings.test.mjs` (`npm test` in `frontend/`) holds the handoff's synthetic
+  acceptance case: baseline → XYZ [10, 10, 10], actual → [12, 15, 12], coronal +9.1 mm then −0.9 mm,
+  plane switches keep the cursor, missing / outside-grid / outside-coverage cases.
 

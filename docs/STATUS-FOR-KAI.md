@@ -1,6 +1,35 @@
-# LungTwin demo: status and Kai's checklist (updated December 4, 2026, night)
+# LungTwin demo: status and Kai's checklist (updated December 6, 2026)
 
 Demo day: **December 7**. Research prototype, not a clinical tool.
+
+## Nodule navigation (NODULE-VIEWER-HANDOFF.md section 1): done on branch `product/nodule-navigation`
+
+A **Findings** bar under the slice sliders: pick a finding, **Jump to baseline nodule** / **Jump to actual
+nodule**, and the signed distance of each marker from the current slice of the active plane. Markers are
+drawn on the CT slices (solid = on this slice, dashed = projected, with distance). Details and conventions:
+contract section 10.
+
+**What you need to add to your packages:** a `finding_id` on each marker, the same id in the baseline and
+follow-up marker files for the same nodule, e.g.
+
+```json
+{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "Verified growth N1", "finding_id": "N1"}]}
+```
+
+Import them as the `earlier` and `actual` `nodule_markers` layers in `layers.json` (follow-up points already
+registered to the baseline grid). Files without `finding_id` still load; each marker is then its own finding.
+
+**Checked on the Mac** (synthetic only): the handoff acceptance numbers as automated tests (9 pass), 14 backend
+tests, `tsc` and build; in the browser, the synthetic case gives +5.1 mm off the baseline coronal slice and
+−0.9 mm after the follow-up jump, disables the follow-up jump for a baseline-only finding and for a marker in
+the uncovered top slices, and keeps 3D working.
+
+**Your direction matrices matter:** jumps are enabled only when the case's `direction_xyz` is the identity. If
+your NPZs carry a non-identity direction, the bar says so and the buttons stay off. Tell me if that is the
+case for Verified growth, Stable control or Typical.
+
+**Not done here:** section 2 (the three real-package checks on your PC) and section 3 (demo wording). The
+offline growth score is not in the app, as the handoff says.
 
 ## P1 from VISHNU-APP-IMPLEMENTATION.md: done, merged into `main`
 
