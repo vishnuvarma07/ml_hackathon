@@ -103,6 +103,9 @@ def describe(volume: Volume, offset_zyx: list[int]) -> dict:
         "shape_zyx": volume.shape_zyx,
         "spacing_xyz_mm": list(volume.spacing_xyz),
         "origin_xyz_mm": list(volume.origin_xyz),
+        # Columns are the physical directions of the X, Y, Z voxel axes (LPS). The viewer enables
+        # nodule jumps and off-plane distances only for the identity matrix in this release.
+        "direction_xyz": [list(row) for row in volume.direction_xyz],
         "offset_zyx": offset_zyx,
         "dtype": "uint8" if volume.data.dtype == bool else "int16",
         "unit": "mask" if volume.data.dtype == bool else "HU",

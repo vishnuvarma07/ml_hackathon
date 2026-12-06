@@ -371,8 +371,13 @@ def read_ply_header(path: Path) -> dict:
             "units": "LPS millimetres"}
 
 
+FINDING_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
 def read_points(path: Path) -> list[dict]:
-    """Marker JSON: {"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "..."}]}."""
+    """Marker JSON: {"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "...",
+    "finding_id": "F1"}]}. finding_id is optional; the same id in the baseline and follow-up marker
+    files links one finding across scans. Files without it stay readable."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -388,5 +393,13 @@ def read_points(path: Path) -> list[dict]:
         if (not isinstance(xyz, list) or len(xyz) != 3
                 or not all(isinstance(v, (int, float)) and np.isfinite(v) for v in xyz)):
             raise VolumeError(f"{path.name} has a point without three finite xyz_mm values")
-        clean.append({"xyz_mm": [float(v) for v in xyz], "label": str(point.get("label", ""))[:80]})
+        entry = {"xyz_mm": [float(v) for v in xyz], "label": str(point.get("label", ""))[:80]}
+        finding = point.get("finding_id")
+        if finding is not None:
+            if not isinstance(finding, str) or not FINDING_ID.match(finding):
+                raise VolumeError(f"{path.name} has an invalid finding_id (letters, digits, _ . - only)")
+            if any(c.get("finding_id") == finding for c in clean):
+                raise VolumeError(f"{path.name} lists finding_id '{finding}' twice")
+            entry["finding_id"] = finding
+        clean.append(entry)
     return clean

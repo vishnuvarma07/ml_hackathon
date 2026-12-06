@@ -37,5 +37,7 @@
 !/frontend/tsconfig.json
 !/frontend/src/
 !/frontend/src/**
+!/frontend/tests/
+!/frontend/tests/*.test.mjs
 !/docs/
 !/docs/*.md

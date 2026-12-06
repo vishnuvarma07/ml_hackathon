@@ -328,3 +328,39 @@ def test_layer_import_rejects_missing_metadata(tmp_path):
     result = subprocess.run([sys.executable, str(script), "--package", str(package), "--case-id", "x",
                              "--label", "X"], env=env, capture_output=True, text=True)
     assert result.returncode != 0 and "forecast_revision" in result.stderr
+
+
+def test_finding_markers_link_roles_and_never_reach_the_model(tmp_path):
+    client = build(tmp_path, fake_mode="full")
+    case = tmp_path / "data" / "cases" / "c1"
+    marker = lambda points: json.dumps({"coordinate_frame": "LPS_mm", "points": points})
+    (case / "base.json").write_text(marker([{"xyz_mm": [0, 0, 0], "label": "N1", "finding_id": "F1"},
+                                            {"xyz_mm": [2, 2, 2], "label": "old style"}]))
+    (case / "obs.json").write_text(marker([{"xyz_mm": [1, 1, 1], "label": "N1", "finding_id": "F1"}]))
+    (case / "bad_id.json").write_text(marker([{"xyz_mm": [0, 0, 0], "finding_id": "../x"}]))
+    (case / "dup_id.json").write_text(marker([{"xyz_mm": [0, 0, 0], "finding_id": "F1"},
+                                              {"xyz_mm": [1, 0, 0], "finding_id": "F1"}]))
+    manifest = json.loads((case / "case.json").read_text())
+    manifest["layers"] = {"earlier": {"nodule_markers": {"file": "base.json"}},
+                          "actual": {"nodule_markers": {"file": "obs.json"}}}
+    (case / "case.json").write_text(json.dumps(manifest))
+
+    base = client.get("/api/cases/c1/meshes/earlier/nodule_markers").json()["points"]
+    assert base[0]["finding_id"] == "F1" and "finding_id" not in base[1]   # old files stay readable
+    assert client.get("/api/cases/c1/meshes/actual/nodule_markers").json()["points"][0]["finding_id"] == "F1"
+    detail = client.get("/api/cases/c1").json()
+    assert detail["reference"]["direction_xyz"] == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+    for bad, reason in (("bad_id.json", "invalid finding_id"), ("dup_id.json", "twice")):
+        manifest["layers"]["actual"]["nodule_markers"]["file"] = bad
+        (case / "case.json").write_text(json.dumps(manifest))
+        response = client.get("/api/cases/c1/meshes/actual/nodule_markers")
+        assert response.status_code == 422 and reason in response.json()["error"]["message"]
+
+    # The forecast request carries only the earlier CT and its geometry: no follow-up marker.
+    assert client.post("/api/cases/c1/predict").status_code == 200
+    job = next((tmp_path / "data" / "jobs").iterdir())
+    with np.load(job / "input.npz") as sent:
+        assert set(sent.files) == {"hu", "spacing_xyz", "origin_xyz", "direction_xyz"}
+        with np.load(case / "e.npz") as earlier:
+            assert np.allclose(sent["hu"], earlier["hu"])

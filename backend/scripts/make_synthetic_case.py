@@ -148,8 +148,19 @@ def main():
     write_surface(folder / "actual_vessels.ply", vessel_mask & inside & covered)
     nodule_mm = [ORIGIN[i] + idx * SPACING[i] for i, idx in enumerate((SHAPE[2] / 2 + 30, SHAPE[1] / 2 - 6,
                                                                          SHAPE[0] / 2 + 10))]
+    # F1 is linked across scans; the follow-up marker sits a few mm away (rigid alignment residual),
+    # so it is off the baseline-centred plane. F2 is baseline-only (missing follow-up marker).
+    # F3 is follow-up-only and lies in the slices the follow-up does not cover (jump disabled).
+    shifted = [nodule_mm[0] + 2.4, nodule_mm[1] + 5.1, nodule_mm[2] + 2.8]
+    second = [ORIGIN[0] + 40 * SPACING[0], ORIGIN[1] + 60 * SPACING[1], ORIGIN[2] + 40 * SPACING[2]]
+    uncovered = [ORIGIN[0] + 70 * SPACING[0], ORIGIN[1] + 56 * SPACING[1], ORIGIN[2] + 92 * SPACING[2]]
     (folder / "nodules.json").write_text(json.dumps({"coordinate_frame": "LPS_mm", "points": [
-        {"xyz_mm": nodule_mm, "label": "SYNTHETIC test marker"}]}), encoding="utf-8")
+        {"xyz_mm": nodule_mm, "label": "SYNTHETIC test marker", "finding_id": "F1"},
+        {"xyz_mm": second, "label": "SYNTHETIC baseline-only marker", "finding_id": "F2"}]}), encoding="utf-8")
+    (folder / "actual_nodules.json").write_text(json.dumps({"coordinate_frame": "LPS_mm", "points": [
+        {"xyz_mm": shifted, "label": "SYNTHETIC test marker", "finding_id": "F1"},
+        {"xyz_mm": uncovered, "label": "SYNTHETIC marker outside coverage", "finding_id": "F3"}]}),
+        encoding="utf-8")
     synthetic = "synthetic phantom geometry (test only)"
     manifest["layers"] = {
         "earlier": {"airways": {"file": "airways.ply", "segmentation": synthetic},
@@ -159,6 +170,9 @@ def main():
         "predicted": ({} if args.no_crop_fixture else
                       {"airways": {"file": "airways.ply", "segmentation": synthetic, "derived_from": "earlier"}}),
         "actual": {"airways": {"file": "airways.ply", "segmentation": synthetic},
+                   "nodule_markers": {"file": "actual_nodules.json", "segmentation": synthetic,
+                                      "label": "Nodule markers (SYNTHETIC)",
+                                      "note": "Observed on the follow-up, registered to the baseline grid"},
                    "pulmonary_vessels": {"file": "actual_vessels.ply", "segmentation": synthetic}},
     }
     (folder / "case.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
