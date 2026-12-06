@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import * as THREE from "three";
 import type { LoadedVolume, Provenance } from "./api";
-import { type Cursor, type Plane, type Shape, type WindowName, WINDOWS, clampCursor, normalAxis } from "./geometry";
 import {
-  CHANGE_DOWN, CHANGE_FULL, CHANGE_MIN, CHANGE_UP, ERROR_COLOR, ERROR_FULL, ERROR_MIN, type Overlay, SlicePanel,
+  type Finding, type Grid, type Jump, NORMAL_CONVENTION, formatMm, isIdentity, isOnSlice, jumpTo, offPlaneMm,
+} from "./findings";
+import { type Cursor, type Plane, type Shape, type WindowName, WINDOWS, clampCursor, normalAxis, sample } from "./geometry";
+import {
+  CHANGE_DOWN, CHANGE_FULL, CHANGE_MIN, CHANGE_UP, ERROR_COLOR, ERROR_FULL, ERROR_MIN, type Overlay, SlicePanel, type SliceMarker,
 } from "./SlicePanel";
 import { type Bounds, type CutAxis, type RenderLayer, SurfaceView, resetView, useSurfaceLink, webglAvailable } from "./Surfaces3D";
 import { Tip } from "./Tip";
@@ -19,6 +22,9 @@ export type Column = {
   fov?: LoadedVolume | null; // hatch where this scan has no data
   overlays?: Partial<Record<Exclude<OverlayKind, "none">, Overlay>>;
   anatomy?: { layers: RenderLayer[]; tag: string; notes: React.ReactNode[]; empty: React.ReactNode };
+  // Which nodule markers this column draws: its own baseline or follow-up markers, or the baseline
+  // marker as a labeled reference (forecast / copy-forward). Follow-up markers never go on a forecast.
+  markerRole?: "baseline" | "reference" | "actual";
 };
 
 type Props = {
@@ -33,6 +39,10 @@ type Props = {
   errorUnavailable: string | null; // why the error overlay is disabled, if it is
   layersDrawer?: React.ReactNode;
   resetToken: string; // camera resets when this changes (new case)
+  findings?: Finding[];
+  grid?: Grid;
+  // Follow-up valid coverage: undefined = no mask supplied, null = still loading.
+  followUpCoverage?: LoadedVolume | null;
 };
 
 const PLANES: Plane[] = ["axial", "coronal", "sagittal"];
@@ -52,6 +62,39 @@ export function Viewer(props: Props) {
     : "3D view unavailable: this browser could not start WebGL. CT slices still work.");
   const link = useSurfaceLink();
   useEffect(() => setCursor(initialCursor), [initialCursor]);
+
+  // ---- Nodule findings (shared location: a jump moves every panel to the same physical point) ----
+  const findings = props.findings ?? [];
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = findings.find((f) => f.id === selectedId) ?? findings[0];
+  const grid = props.grid;
+  const navigable = !!grid && isIdentity(grid.direction);
+  const coverage = props.followUpCoverage;
+  const followUpCovered = (z: number, y: number, x: number) =>
+    coverage === undefined ? true : coverage === null ? null : sample(coverage, z, y, x) > 0;
+  const jumps: Record<"baseline" | "actual", Jump> | null = grid && selected ? {
+    baseline: jumpTo(selected.baseline, grid),
+    actual: jumpTo(selected.actual, grid, followUpCovered),
+  } : null;
+  const jump = (target: Jump) => { if (target.ok) setCursor(target.cursorZyx as Cursor); };
+  const markersFor = (column: Column, plane: Plane): SliceMarker[] => {
+    if (!grid || !navigable || !column.markerRole) return [];
+    const role = column.markerRole === "actual" ? "actual" : "baseline";
+    const out: SliceMarker[] = [];
+    for (const finding of findings) {
+      const marker = finding[role];
+      if (!marker) continue;
+      const placed = jumpTo(marker, grid);   // in-grid voxel for drawing; coverage does not hide a marker
+      if (!placed.ok) continue;
+      const distance = offPlaneMm(marker.xyzMm, plane, cursor, grid);
+      const what = column.markerRole === "reference" ? "Baseline marker shown as a reference (not a forecast detection)"
+        : column.markerRole === "actual" ? "Observed follow-up marker (registered to the baseline grid)" : "Baseline marker";
+      out.push({ key: finding.id, voxelZyx: placed.cursorZyx as Cursor, onSlice: isOnSlice(distance, plane, grid),
+        distance: formatMm(distance), tone: column.markerRole, selected: finding === selected,
+        title: `${finding.id} · ${what} · ${marker.label}` });
+    }
+    return out;
+  };
 
   const available = (kind: Exclude<OverlayKind, "none">) => columns.some((c) => c.overlays?.[kind]);
   useEffect(() => {
@@ -161,6 +204,62 @@ export function Viewer(props: Props) {
         ))}
       </div>
 
+      {findings.length > 0 && selected && jumps && grid && (
+        <div className="findings" role="group" aria-label="Nodule findings">
+          <Tip text="Verified point markers from the data package, for inspection only. A marker is not a segmented nodule, a measurement or a forecast detection.">
+            <span><b>Findings</b></span>
+          </Tip>
+          {findings.length > 1 ? (
+            <select value={selected.id} onChange={(e) => setSelectedId(e.target.value)} aria-label="Finding">
+              {findings.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.id}{f.linked ? "" : f.baseline ? " · baseline only" : " · follow-up only"}
+                </option>
+              ))}
+            </select>
+          ) : <span>{selected.id}</span>}
+          {(["baseline", "actual"] as const).map((role) => {
+            const target = jumps[role];
+            const name = role === "baseline" ? "baseline" : "actual";
+            const help = target.ok
+              ? `Moves every panel to the ${role === "baseline" ? "baseline" : "observed follow-up"} marker on the shared grid (voxel x${target.voxelXyz[0]} y${target.voxelXyz[1]} z${target.voxelXyz[2]}).`
+              : `Unavailable: ${target.reason}.`;
+            return (
+              <Tip key={role} text={help}>
+                <button disabled={!target.ok} onClick={() => jump(target)}>Jump to {name} nodule</button>
+              </Tip>
+            );
+          })}
+          <Tip text="Every panel shows the same physical slice. A follow-up marker can sit off a baseline-centred slice because of alignment or real change; use its own jump to land on it.">
+            <span className="muted">Shared location</span>
+          </Tip>
+          {navigable ? (
+            <span className="distances" role="status">
+              Distance from the current {activePlane} slice ({NORMAL_CONVENTION[activePlane]}):{" "}
+              {(["baseline", "actual"] as const).map((role, i) => {
+                const marker = selected[role];
+                const label = role === "baseline" ? "baseline marker" : "follow-up marker";
+                if (!marker) return <span key={role}>{i ? " · " : ""}{label}: none</span>;
+                const mm = offPlaneMm(marker.xyzMm, activePlane, cursor, grid);
+                return <span key={role}>{i ? " · " : ""}{label} <b>{formatMm(mm)}</b>{" "}
+                  ({isOnSlice(mm, activePlane, grid) ? "on this slice" : "off this slice"})</span>;
+              })}
+              {!jumps.actual.ok && selected.actual && <> · follow-up jump unavailable: {jumps.actual.reason}</>}
+            </span>
+          ) : (
+            <span className="distances warn-text" role="status">
+              Jumps and distances are off: this scan's direction is not the identity matrix, which this release
+              does not support.
+            </span>
+          )}
+          <span className="marker-key muted">
+            <span className="swatch-ring baseline" /> baseline · <span className="swatch-ring reference" /> baseline
+            reference on the forecast · <span className="swatch-ring actual" /> observed follow-up. Solid ring = on this
+            slice; dashed = projected from another slice (selected finding shows its distance).
+          </span>
+        </div>
+      )}
+
       <details className="more">
         <summary>Display options and keyboard help</summary>
         <div className="toolbar">
@@ -235,6 +334,7 @@ export function Viewer(props: Props) {
                     cursor={cursor}
                     window={WINDOWS[windowName]}
                     onCursor={update}
+                    markers={markersFor(column, plane)}
                   />
                 ) : (
                   <div className="placeholder" role="status">{column.status ?? "Not available"}</div>

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError, api, type CaseDetail, type ForecastScope, type ForecastSource, type CaseSummary, type Health, type LayerId, type LoadedVolume,
-  type MeasuredMetrics, type MeshKind, type Results, type VolumeKind,
+  type MarkerJson, type MeasuredMetrics, type MeshKind, type Results, type VolumeKind,
 } from "./api";
+import { type Grid, type Vec3, buildFindings } from "./findings";
 import type { Cursor, Shape } from "./geometry";
 import {
   DEFAULT_SELECTION, LAYER_INFO, LAYER_ORDER, type LayerSelection, assetKey, hex, useLayerAssets,
@@ -157,6 +158,28 @@ export default function App() {
   }
   const assets = useLayerAssets(caseId, scopeOf(detail), wanted);
 
+  // Nodule markers for finding navigation: baseline and observed follow-up only, fetched in both
+  // view modes. Forecast markers are never used for navigation.
+  const [markers, setMarkers] = useState<{ caseId: string; baseline: MarkerJson[]; actual: MarkerJson[] } | null>(null);
+  const markerSources = detail && detail.case_id === caseId
+    ? `${!!detail.layers.earlier?.nodule_markers}|${!!detail.layers.actual?.nodule_markers}` : null;
+  useEffect(() => {
+    if (!caseId || !detail || detail.case_id !== caseId) return;
+    const controller = new AbortController();
+    const fetchRole = (role: "earlier" | "actual") => (detail.layers[role]?.nodule_markers
+      ? api.layer(caseId, role, "nodule_markers", controller.signal)
+        .then((asset) => (asset.geometry === "points" ? asset.points : []))
+        .catch(() => [] as MarkerJson[])   // the panel notes already show why a marker layer failed
+      : Promise.resolve([] as MarkerJson[]));
+    Promise.all([fetchRole("earlier"), fetchRole("actual")]).then(([baseline, actual]) => {
+      if (!controller.signal.aborted) setMarkers({ caseId, baseline, actual });
+    });
+    return () => controller.abort();
+  }, [caseId, markerSources]); // eslint-disable-line react-hooks/exhaustive-deps
+  const findings = useMemo(() => (markers && markers.caseId === caseId
+    ? buildFindings(markers.baseline, markers.actual) : []), [markers, caseId]);
+
+
   const anatomyFor = (role: MeshKind, copy = false): Column["anatomy"] => {
     if (role === "predicted" && !detail?.volumes.predicted) {
       return { layers: [], notes: [], tag: "", empty: "No forecast for this case yet, so no forecast anatomy" };
@@ -202,6 +225,10 @@ export default function App() {
   };
 
   const reference = detail?.reference;
+  const grid: Grid | undefined = reference ? {
+    shapeZyx: reference.shape_zyx, spacingXyz: reference.spacing_xyz_mm, originXyz: reference.origin_xyz_mm,
+    direction: (reference.direction_xyz ?? [[NaN, 0, 0], [0, NaN, 0], [0, 0, NaN]]) as [Vec3, Vec3, Vec3],
+  } : undefined;
   const shape = reference?.shape_zyx as Shape | undefined;
   const initialCursor = useMemo<Cursor>(
     () => (shape ? [Math.floor(shape[0] / 2), Math.floor(shape[1] / 2), Math.floor(shape[2] / 2)] : [0, 0, 0]),
@@ -223,7 +250,7 @@ export default function App() {
     ? {
       key: "baseline", title: "Copy-forward (assumes no change)", volume: volumes.baseline ?? null,
       badge: provenanceBadge({ source: "copy_baseline" }), status: statusFor("baseline", "Loading…"),
-      overlays: errorOverlay, anatomy: anatomyFor("earlier", true),
+      overlays: errorOverlay, anatomy: anatomyFor("earlier", true), markerRole: "reference",
     }
     : {
       key: "predicted", title: "12-month model forecast", volume: volumes.predicted ?? null,
@@ -234,13 +261,13 @@ export default function App() {
         : statusFor("predicted", model?.available ? "No forecast yet. Press “Run forecast”."
           : "Model unavailable — no forecast to show."),
       overlays: { ...(earlier ? { change: { kind: "change" as const, ref: earlier } } : {}), ...errorOverlay },
-      anatomy: anatomyFor("predicted"),
+      anatomy: anatomyFor("predicted"), markerRole: "reference",
     };
 
   const columns: Column[] = [{
     key: "earlier", title: "Baseline CT", volume: earlier,
     badge: { text: "Earlier scan · model input", tone: "muted" }, status: statusFor("earlier", "Missing"),
-    anatomy: anatomyFor("earlier"),
+    anatomy: anatomyFor("earlier"), markerRole: "baseline",
   }];
   if (horizon === "12mo") {
     columns.push(middleColumn);
@@ -251,7 +278,7 @@ export default function App() {
         badge: { text: covered ? "Recorded scan, rigidly aligned · hatched = outside its coverage"
           : "Recorded scan, rigidly aligned to the baseline grid", tone: "muted" },
         status: statusFor("actual", "No follow-up scan for this case"),
-        anatomy: anatomyFor("actual"),
+        anatomy: anatomyFor("actual"), markerRole: "actual",
       });
     }
   }
@@ -365,6 +392,9 @@ export default function App() {
           errorUnavailable={detail.volumes.actual ? null : "needs an actual follow-up scan"}
           layersDrawer={layersDrawer}
           resetToken={caseId ?? ""}
+          findings={findings}
+          grid={grid}
+          followUpCoverage={detail.volumes.covered ? (volumes.covered ?? null) : undefined}
         />
       ) : (
         caseId && !fatal && <div className="banner" role="status">{detail ? "This case has no valid earlier scan."

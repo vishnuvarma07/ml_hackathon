@@ -15,6 +15,7 @@ export type VolumeMeta = {
   shape_zyx: [number, number, number];
   spacing_xyz_mm: [number, number, number];
   origin_xyz_mm: [number, number, number];
+  direction_xyz?: [[number, number, number], [number, number, number], [number, number, number]];
   offset_zyx: [number, number, number];
   dtype: "int16" | "uint8";
   unit: "HU" | "mask";
@@ -90,7 +91,9 @@ export type MeshMeta = {
 };
 export type LayerAsset =
   | { geometry: "mesh"; buffer: ArrayBuffer }
-  | { geometry: "points"; points: { xyz_mm: [number, number, number]; label: string }[] };
+  | { geometry: "points"; points: MarkerJson[] };
+/** finding_id links the same finding in the baseline and follow-up marker files. */
+export type MarkerJson = { xyz_mm: [number, number, number]; label: string; finding_id?: string };
 
 export type VolumeKind = "earlier" | "predicted" | "actual" | "baseline" | "lung" | "covered";
 

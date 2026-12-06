@@ -141,3 +141,20 @@ button[aria-disabled="true"], .timeline button:disabled { text-decoration: line-
   .sliders input[type=range] { width: 110px; }
 }
 .surface-cell .surface-tag { top: auto; bottom: 4px; left: 6px; max-width: 60%; }
+
+/* Nodule finding navigation */
+.findings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; background: #161b22;
+  border: 1px solid #30363d; border-radius: 6px; padding: 8px 10px; margin: 6px 0; font-size: 13px; }
+.findings select { max-width: 240px; }
+.findings .distances { flex-basis: 100%; font-variant-numeric: tabular-nums; }
+.findings .marker-key { flex-basis: 100%; }
+.swatch-ring { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid; vertical-align: -1px; }
+.swatch-ring.baseline, .marker.baseline { border-color: #ffd23f; }
+.swatch-ring.reference, .marker.reference { border-color: #c9a227; }
+.swatch-ring.actual, .marker.actual { border-color: #3fd2ff; }
+.marker { position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%;
+  border: 2px solid; pointer-events: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6); opacity: 0.75; }
+.marker.off { border-style: dashed; opacity: 0.55; }
+.marker.selected { width: 22px; height: 22px; margin: -11px 0 0 -11px; opacity: 1; }
+.marker-distance { position: absolute; left: 24px; top: -3px; white-space: nowrap; font-size: 11px; color: #e6edf3;
+  background: rgba(0, 0, 0, 0.65); padding: 0 4px; border-radius: 3px; }

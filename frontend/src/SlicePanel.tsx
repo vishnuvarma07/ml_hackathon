@@ -13,6 +13,18 @@ type Props = {
   cursor: Cursor;
   window: { width: number; level: number };
   onCursor: (cursor: Cursor) => void;
+  markers?: SliceMarker[];
+};
+
+/** A nodule marker drawn on this slice: solid ring on the slice, dashed ring when projected. */
+export type SliceMarker = {
+  key: string;
+  voxelZyx: Cursor; // rounded reference-grid voxel of the marker
+  onSlice: boolean;
+  distance: string; // signed off-plane distance, e.g. "+9.1 mm"
+  tone: "baseline" | "reference" | "actual";
+  selected: boolean;
+  title: string;
 };
 
 /**
@@ -33,7 +45,7 @@ export type Overlay =
 const clip = (v: number) => Math.max(-1000, Math.min(400, v));
 
 /** One plane of one volume, drawn on the reference grid with a synchronized crosshair. */
-export function SlicePanel({ plane, volume, mask, fov, overlay, shape, spacing, cursor, window, onCursor }: Props) {
+export function SlicePanel({ plane, volume, mask, fov, overlay, shape, spacing, cursor, window, onCursor, markers }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const { w, h, mmW, mmH } = planeSize(plane, shape, spacing);
 
@@ -146,6 +158,17 @@ export function SlicePanel({ plane, volume, mask, fov, overlay, shape, spacing, 
       <div className="slice-label">
         {plane} {cursor[axis] + 1}/{shape[axis]}
       </div>
+      {markers?.map((m) => {
+        const [col, row] = refToPixel(plane, m.voxelZyx, shape);
+        return (
+          <div key={m.key} role="img" aria-label={`${m.title}: ${m.onSlice ? "on this slice" : `${m.distance} off this slice`}`}
+            title={m.title}
+            className={`marker ${m.tone} ${m.onSlice ? "on" : "off"} ${m.selected ? "selected" : ""}`}
+            style={{ left: `${((col + 0.5) / w) * 100}%`, top: `${((row + 0.5) / h) * 100}%` }}>
+            {!m.onSlice && m.selected && <span className="marker-distance">{m.distance}</span>}
+          </div>
+        );
+      })}
     </div>
   );
 }
