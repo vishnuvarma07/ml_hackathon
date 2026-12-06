@@ -2,7 +2,45 @@
 
 Demo day: **December 7**. Research prototype, not a clinical tool.
 
-## Nodule navigation (NODULE-VIEWER-HANDOFF.md section 1): done on branch `product/nodule-navigation`
+## Kai: what to do next (before the December 7 demo)
+
+Everything below is on `main`. Nothing on the app side is waiting on new code; it is waiting on your real
+packages and a run on your PC. Do these in order and send back the short report in step 7.
+
+1. **Update and start.** `git switch main && git pull`, then in `frontend/`: `npm install` and `npm run build`.
+   Start the app as before with `LUNGTWIN_CHECKPOINT` pointing at `cohort150.pt`, `LUNGTWIN_DEVICE=cuda` and
+   `LUNGTWIN_PYTHON` at your `.venv` python (it must import `skimage` for the live surface).
+2. **Add `finding_id`s to your nodule markers** for **Verified growth** and **Stable control**: the same id in
+   the baseline and follow-up marker files for the same nodule, follow-up points already registered to the
+   baseline grid (format in the next section). Files without ids still load, but nothing can be linked.
+3. **Import the three packages** with their `layers.json`, adding the two marker files as
+   `{"role": "earlier", "layer": "nodule_markers", "file": "...", "segmentation": "reviewed annotation (source)"}`
+   and the same with `"role": "actual"`:
+
+   ```powershell
+   .\.venv\Scripts\python.exe backend\scripts\import_demo_package.py --package <folder> --case-id <id> --label "<label>" --layers <folder>\layers.json
+   ```
+
+4. **Run the three checks from section 2 of [NODULE-VIEWER-HANDOFF.md](NODULE-VIEWER-HANDOFF.md):**
+   - **Verified growth:** pick the finding, **Jump to baseline nodule** and **Jump to actual nodule**; both land
+     on the nodule; compare the forecast panel at the same slice (expect a faint or absent nodule there).
+   - **Stable control:** after **Jump to baseline nodule**, the follow-up marker reads as off-slice (dashed ring,
+     distance shown); **Jump to actual nodule** lands on the opacity and reads "on this slice".
+   - **Typical:** in **3D + slices**, check outer surface, airways and vessels for every role: Isolate, lung
+     opacity, Reset layers, linked rotation and the cut plane; the CT stays usable if a layer is missing.
+5. **If the jump buttons say "direction is not the identity matrix",** your NPZs carry a non-identity
+   `direction_xyz`. Jumps are deliberately off in that case; tell me which cases, and do not demo the jumps on
+   them.
+6. **Live forecast check (P1):** on a case that is not Typical, press **Run forecast**. The forecast badge should
+   read "Live forecast · cohort150.pt · … · run at <time>" with a lung surface in 3D; **Packaged** and back
+   both work. Saved airway/vessel layers keep their own labels.
+7. **Report back,** per case: anything missing (package file, layer, marker), any UI behaviour that looked wrong
+   (with a screenshot), any provenance label that was wrong, and how long Run forecast took on CUDA.
+
+For the demo itself, keep to section 3 of the handoff: baseline, annual forecast and actual follow-up; 3 and 6
+months stay disabled; markers are for inspection only, with no follow-up alerts.
+
+## Nodule navigation (NODULE-VIEWER-HANDOFF.md section 1): done, merged into `main`
 
 A **Findings** bar under the slice sliders: pick a finding, **Jump to baseline nodule** / **Jump to actual
 nodule**, and the signed distance of each marker from the current slice of the active plane. Markers are
@@ -28,7 +66,7 @@ the uncovered top slices, and keeps 3D working.
 your NPZs carry a non-identity direction, the bar says so and the buttons stay off. Tell me if that is the
 case for Verified growth, Stable control or Typical.
 
-**Not done here:** section 2 (the three real-package checks on your PC) and section 3 (demo wording). The
+**Not done here:** section 2 (the three real-package checks on your PC, steps 2–5 above) and section 3 (demo wording). The
 offline growth score is not in the app, as the handoff says.
 
 ## P1 from VISHNU-APP-IMPLEMENTATION.md: done, merged into `main`
@@ -52,7 +90,7 @@ Checked on the Mac with the synthetic case, a stand-in model (copies the input; 
 panel with the run time; a second run replaced it; breaking the mesh step showed the unavailable
 message with the new CT; Packaged showed the fixture. 13 backend tests pass; `tsc` and the build pass.
 
-**Not checked: your real checkpoint on CUDA.** On your PC, please:
+**Not checked: your real checkpoint on CUDA** (step 6 of the list at the top). On your PC, please:
 
 1. `git switch main && git pull`, then start the app as before.
 2. Run forecast on the **second** real case (keep the typical one as the precomputed fallback).
