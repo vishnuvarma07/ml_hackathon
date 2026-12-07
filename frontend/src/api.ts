@@ -37,9 +37,11 @@ export type MeasuredMetrics = {
   cohort: MetricBlock;
 } | null;
 
-export type CaseSummary = { case_id: string; label: string; synthetic: boolean; error?: string };
+export type CaseSummary = { case_id: string; label: string; synthetic: boolean; imported?: boolean; error?: string };
 
 export type CaseDetail = CaseSummary & {
+  candidate_search?: { count: number; revision: string };
+  baseline_branches?: "queued" | "running" | "failed" | null;
   description: string;
   reference: VolumeMeta | undefined;
   volumes: Partial<Record<VolumeKind, VolumeMeta>>;
@@ -75,7 +77,7 @@ const scopeQuery = (scope?: ForecastScope) => {
 };
 
 export type MeshKind = "earlier" | "predicted" | "actual";
-export type LayerId = "lung_surface" | "airways" | "pulmonary_vessels" | "nodule_markers" | "ribs_spine";
+export type LayerId = "lung_surface" | "airways" | "pulmonary_vessels" | "nodule_surface" | "nodule_markers" | "nodule_candidates" | "ribs_spine";
 export type MeshMeta = {
   kind: MeshKind;
   layer: LayerId;
@@ -172,8 +174,22 @@ export const api = {
   health: () => getJson<Health>("/api/health"),
   results: () => getJson<Results>("/api/results"),
   cases: () => getJson<{ cases: CaseSummary[] }>("/api/cases"),
+  importScan: (file: File, label: string) =>
+    getJson<CaseSummary & { reference: VolumeMeta }>("/api/cases/import", {
+      method: "POST", body: file,
+      headers: { "Content-Type": "application/octet-stream", "X-Case-Label": encodeURIComponent(label) },
+    }),
   detail: (id: string, forecast?: ForecastSource) =>
     getJson<CaseDetail>(`/api/cases/${encodeURIComponent(id)}${scopeQuery({ forecast })}`),
+  attachContour: (id: string, role: "earlier" | "predicted", file: File, revision?: string) =>
+    getJson<{ status: string }>(`/api/cases/${encodeURIComponent(id)}/nodule-contour/${role}` +
+      (revision ? `?revision=${encodeURIComponent(revision)}` : ""), {
+        method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" },
+      }),
+  detectNodules: (id: string) => getJson<{ count: number }>(`/api/cases/${encodeURIComponent(id)}/detect-nodules`, { method: "POST" }),
+  buildAnatomy: (id: string, role: "earlier" | "predicted", revision?: string) =>
+    getJson<{ status: string }>(`/api/cases/${encodeURIComponent(id)}/anatomy/${role}` +
+      (revision ? `?revision=${encodeURIComponent(revision)}` : ""), { method: "POST" }),
   predict: (id: string) =>
     getJson<{ status: string; revision: string; volume: VolumeMeta; surface: SurfaceStatus }>(`/api/cases/${encodeURIComponent(id)}/predict`, {
       method: "POST",

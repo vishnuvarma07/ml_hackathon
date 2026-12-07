@@ -6,9 +6,11 @@ import { type MarkerPoint, parsePly } from "./Surfaces3D";
 
 /** Same colour for a layer in every panel; scan provenance is given in text, not colour. */
 export const LAYER_INFO: Record<LayerId, { label: string; short: string; color: number }> = {
-  lung_surface: { label: "Lung surface", short: "Lung surface", color: 0x9fb8d0 },
-  airways: { label: "Airways", short: "Airways", color: 0x4fd1e8 },
-  pulmonary_vessels: { label: "Pulmonary vessels", short: "Vessels", color: 0xe0605a },
+  lung_surface: { label: "Lung surface", short: "Lung surface", color: 0xa7b3b2 },
+  airways: { label: "Airways", short: "Airways", color: 0x9ed4be },
+  pulmonary_vessels: { label: "Pulmonary vessels", short: "Vessels", color: 0xdd807b },
+  nodule_surface: { label: "Nodule surface", short: "Nodule surface", color: 0xe6b56d },
+  nodule_candidates: { label: "AI nodule candidates", short: "AI candidates", color: 0xdd807b },
   nodule_markers: { label: "Verified nodule markers", short: "Nodule markers", color: 0xffd23f },
   ribs_spine: { label: "Ribs and spine", short: "Ribs/spine", color: 0xe8e2d0 },
 };
@@ -17,8 +19,8 @@ export const hex = (color: number) => `#${color.toString(16).padStart(6, "0")}`;
 
 export type LayerSelection = { visible: Record<LayerId, boolean>; lungOpacity: number };
 export const DEFAULT_SELECTION: LayerSelection = {
-  visible: { lung_surface: true, airways: false, pulmonary_vessels: false, nodule_markers: false, ribs_spine: false },
-  lungOpacity: 1,
+  visible: { lung_surface: true, airways: true, pulmonary_vessels: true, nodule_surface: true, nodule_markers: false, nodule_candidates: true, ribs_spine: false },
+  lungOpacity: 0.25,
 };
 
 export type Asset =
@@ -33,8 +35,8 @@ export const assetKey = (role: MeshKind, layer: LayerId) => `${role}/${layer}`;
  * aborts in-flight requests, drops their results and disposes cached geometries, so layers from a
  * previous case or forecast run can never appear. Hidden layers are not fetched until wanted.
  */
-export function useLayerAssets(caseId: string | null, forecast: ForecastScope, wanted: [MeshKind, LayerId][]) {
-  const scopeId = `${caseId}|${forecast.forecast}|${forecast.revision}`;
+export function useLayerAssets(caseId: string | null, forecast: ForecastScope, wanted: [MeshKind, LayerId][], refresh: string | number = 0) {
+  const scopeId = `${caseId}|${forecast.forecast}|${forecast.revision}|${refresh}`;
   const [state, setState] = useState<{ scope: string; map: Record<string, Asset> }>({ scope: "", map: {} });
   const scope = useRef<{ id: string; controller: AbortController; cache: Record<string, Asset> } | null>(null);
 

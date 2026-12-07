@@ -129,7 +129,7 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.localClippingEnabled = true;
-    renderer.setClearColor(0x05070a);
+    renderer.setClearColor(0x141a1c);
     renderer.domElement.setAttribute("aria-label", label);
     renderer.domElement.setAttribute("role", "img");
     element.prepend(renderer.domElement);
@@ -145,9 +145,9 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
     const quad = new THREE.Group();
     const quadGeometry = new THREE.PlaneGeometry(1, 1);
     const quadMaterials = [
-      new THREE.MeshBasicMaterial({ color: 0xffc800, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
+      new THREE.MeshBasicMaterial({ color: 0xe6b56d, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
         depthWrite: false }),
-      new THREE.LineBasicMaterial({ color: 0xffc800 }),
+      new THREE.LineBasicMaterial({ color: 0xe6b56d }),
     ];
     const edges = new THREE.EdgesGeometry(quadGeometry);
     quad.add(new THREE.Mesh(quadGeometry, quadMaterials[0]));

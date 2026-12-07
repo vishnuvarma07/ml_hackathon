@@ -9,6 +9,7 @@ import {
   CHANGE_DOWN, CHANGE_FULL, CHANGE_MIN, CHANGE_UP, ERROR_COLOR, ERROR_FULL, ERROR_MIN, type Overlay, SlicePanel, type SliceMarker,
 } from "./SlicePanel";
 import { type Bounds, type CutAxis, type RenderLayer, SurfaceView, resetView, useSurfaceLink, webglAvailable } from "./Surfaces3D";
+import type { LayerId } from "./api";
 import { Tip } from "./Tip";
 
 export type OverlayKind = "none" | "change" | "error";
@@ -40,6 +41,10 @@ type Props = {
   layersDrawer?: React.ReactNode;
   resetToken: string; // camera resets when this changes (new case)
   findings?: Finding[];
+  onJumpRole: (role: "baseline" | "actual") => void;
+  vesselAvailable: boolean;
+  isolation: LayerId | null;
+  onIsolate: (id: LayerId | null) => void;
   grid?: Grid;
   // Follow-up valid coverage: undefined = no mask supplied, null = still loading.
   followUpCoverage?: LoadedVolume | null;
@@ -52,12 +57,12 @@ const PHYSICAL_AXIS: Record<Plane, CutAxis> = { axial: 2, coronal: 1, sagittal: 
 export function Viewer(props: Props) {
   const { columns, shape, spacing, origin, mask, initialCursor, mode, errorLabel, errorUnavailable } = props;
   const [cursor, setCursor] = useState<Cursor>(initialCursor);
-  const [layout, setLayout] = useState<Plane | "all">("all");
+  const [layout, setLayout] = useState<Plane | "all">("axial");
   const [windowName, setWindowName] = useState<WindowName>("Lung");
   const [showMask, setShowMask] = useState(false);
   const [overlay, setOverlay] = useState<OverlayKind>("none");
   const [activePlane, setActivePlane] = useState<Plane>("axial");
-  const [clip, setClip] = useState(true);
+  const [clip, setClip] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(webglAvailable() ? null
     : "3D view unavailable: this browser could not start WebGL. CT slices still work.");
   const link = useSurfaceLink();
@@ -76,7 +81,11 @@ export function Viewer(props: Props) {
     baseline: jumpTo(selected.baseline, grid),
     actual: jumpTo(selected.actual, grid, followUpCovered),
   } : null;
-  const jump = (target: Jump) => { if (target.ok) setCursor(target.cursorZyx as Cursor); };
+  const jump = (role: "baseline" | "actual", target: Jump) => {
+    if (!target.ok) return;
+    props.onJumpRole(role);
+    setCursor(target.cursorZyx as Cursor);
+  };
   const markersFor = (column: Column, plane: Plane): SliceMarker[] => {
     if (!grid || !navigable || !column.markerRole) return [];
     const role = column.markerRole === "actual" ? "actual" : "baseline";
@@ -143,17 +152,18 @@ export function Viewer(props: Props) {
 
   const cutAxis = PHYSICAL_AXIS[activePlane];
   const cutMm = origin[cutAxis] + cursor[normalAxis[activePlane]] * spacing[cutAxis];
-  const slicePlanes = mode === "3d" ? [activePlane] : layout === "all" ? PLANES : [layout];
+  const slicePlanes = mode === "3d" ? [activePlane] : layout === "all" ? PLANES : [activePlane];
   const show3d = mode === "3d" && !webglError;
 
   return (
     <div className="viewer">
       <div className="toolbar">
+        {jumps?.baseline.ok && <button className="on" onClick={() => jump("baseline", jumps.baseline)}>Jump to nodule</button>}
         {mode === "slices" ? (
           <div className="group" role="group" aria-label="Planes shown">
             <span>Planes</span>
             {(["all", ...PLANES] as const).map((p) => (
-              <button key={p} className={`cap ${layout === p ? "on" : ""}`} aria-pressed={layout === p} onClick={() => setLayout(p)}>
+              <button key={p} className={`cap ${(layout === "all" ? p === "all" : activePlane === p) ? "on" : ""}`} aria-pressed={layout === "all" ? p === "all" : activePlane === p} onClick={() => { setLayout(p); if (p !== "all") setActivePlane(p); }}>
                 {p === "all" ? "All three" : p}
               </button>
             ))}
@@ -168,7 +178,10 @@ export function Viewer(props: Props) {
                 onClick={() => setActivePlane(p)}>{p}</button>
             ))}
             <label className="group"><input type="checkbox" checked={clip} onChange={(e) => setClip(e.target.checked)} />
-              Cut anatomy at plane</label>
+              Cut at slice</label>
+            <button disabled={!props.vesselAvailable} aria-pressed={props.isolation === "pulmonary_vessels"}
+              onClick={() => props.onIsolate("pulmonary_vessels")}>Vessels only</button>
+            {props.isolation && <button onClick={() => props.onIsolate(null)}>Exit isolation</button>}
             <button onClick={() => resetView(link, bounds)} aria-label="Reset 3D camera to anterior view">Reset view</button>
           </div>
         )}
@@ -205,7 +218,7 @@ export function Viewer(props: Props) {
       </div>
 
       {findings.length > 0 && selected && jumps && grid && (
-        <div className="findings" role="group" aria-label="Nodule findings">
+        <details className="more findings-drawer"><summary>Findings</summary><div className="findings" role="group" aria-label="Nodule findings">
           <Tip text="Verified point markers from the data package, for inspection only. A marker is not a segmented nodule, a measurement or a forecast detection.">
             <span><b>Findings</b></span>
           </Tip>
@@ -213,20 +226,20 @@ export function Viewer(props: Props) {
             <select value={selected.id} onChange={(e) => setSelectedId(e.target.value)} aria-label="Finding">
               {findings.map((f) => (
                 <option key={f.id} value={f.id}>
-                  {f.id}{f.linked ? "" : f.baseline ? " · baseline only" : " · follow-up only"}
+                  {f.id.startsWith("AI-") ? f.baseline?.label : f.id}{f.linked ? "" : f.baseline ? " · baseline only" : " · follow-up only"}
                 </option>
               ))}
             </select>
           ) : <span>{selected.id}</span>}
           {(["baseline", "actual"] as const).map((role) => {
             const target = jumps[role];
-            const name = role === "baseline" ? "baseline" : "actual";
+            const name = role === "baseline" ? "baseline" : "observed";
             const help = target.ok
               ? `Moves every panel to the ${role === "baseline" ? "baseline" : "observed follow-up"} marker on the shared grid (voxel x${target.voxelXyz[0]} y${target.voxelXyz[1]} z${target.voxelXyz[2]}).`
               : `Unavailable: ${target.reason}.`;
             return (
               <Tip key={role} text={help}>
-                <button disabled={!target.ok} onClick={() => jump(target)}>Jump to {name} nodule</button>
+                <button disabled={!target.ok} onClick={() => jump(role, target)}>Jump to {name} nodule</button>
               </Tip>
             );
           })}
@@ -257,7 +270,8 @@ export function Viewer(props: Props) {
             reference on the forecast · <span className="swatch-ring actual" /> observed follow-up. Solid ring = on this
             slice; dashed = projected from another slice (selected finding shows its distance).
           </span>
-        </div>
+          <p className="muted">No verified size measurements are provided by these marker files.</p>
+        </div></details>
       )}
 
       <details className="more">
@@ -290,7 +304,7 @@ export function Viewer(props: Props) {
       </details>
 
       {overlay !== "none" && <OverlayLegend kind={overlay} errorLabel={errorLabel} />}
-      {mode === "3d" && props.layersDrawer}
+      {mode === "3d" && props.layersDrawer && <details className="more" open><summary>Layers</summary>{props.layersDrawer}</details>}
       {mode === "3d" && webglError && <div className="banner warn" role="status">{webglError}</div>}
 
       <div className="grid" style={{ "--cols": columns.length } as React.CSSProperties}>
@@ -321,7 +335,7 @@ export function Viewer(props: Props) {
               </div>
             )}
             {slicePlanes.map((plane) => (
-              <div key={plane} className="cell" onPointerDown={() => setActivePlane(plane)}>
+              <div key={plane} className={show3d ? "cell ct-strip" : "cell"} onPointerDown={() => setActivePlane(plane)}>
                 {column.volume ? (
                   <SlicePanel
                     plane={plane}

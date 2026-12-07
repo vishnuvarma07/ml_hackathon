@@ -14,10 +14,19 @@ import { type Column, Viewer, provenanceBadge } from "./Viewer";
 
 type Loaded = Partial<Record<VolumeKind, LoadedVolume>>;
 type Errors = Partial<Record<VolumeKind, string>>;
-type Horizon = "baseline" | "12mo";
+const PAIRINGS = [
+  { id: "baseline-forecast", label: "Baseline vs. forecast", scans: ["earlier", "predicted"] },
+  { id: "forecast-actual", label: "Forecast vs. actual", scans: ["predicted", "actual"] },
+  { id: "baseline-actual", label: "Baseline vs. actual", scans: ["earlier", "actual"] },
+  { id: "baseline-copy", label: "Baseline vs. copy-forward", scans: ["earlier", "baseline"] },
+] as const;
+type Pairing = typeof PAIRINGS[number]["id"];
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const ROLE_NAME: Record<MeshKind, string> = { earlier: "baseline", predicted: "forecast", actual: "follow-up" };
+
+const DEMO_CASES = new Set(["verified-growth", "stable-control"]);
+const isBranch = (id: LayerId) => id === "airways" || id === "pulmonary_vessels";
 
 export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
@@ -26,10 +35,25 @@ export default function App() {
   const [detail, setDetail] = useState<CaseDetail | null>(null);
   const [volumes, setVolumes] = useState<Loaded>({});
   const [errors, setErrors] = useState<Errors>({});
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importLabel, setImportLabel] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
-  const [copyForward, setCopyForward] = useState(false);
-  const [horizon, setHorizon] = useState<Horizon>("12mo");
-  const [mode, setMode] = useState<"slices" | "3d">("slices");
+  const [pairing, setPairing] = useState<Pairing>("baseline-forecast");
+  const [isolation, setIsolation] = useState<LayerId | null>(null);
+  const copyForward = pairing === "baseline-copy";
+  const [mode, setMode] = useState<"slices" | "3d">("3d");
+  const [showReferenceCases, setShowReferenceCases] = useState(false);
+  const [baselineBranches, setBaselineBranches] = useState(true);
+  const [contourRefresh, setContourRefresh] = useState(0);
+  const [contourJob, setContourJob] = useState(false);
+  const [contourError, setContourError] = useState<string | null>(null);
+  const [branchJob, setBranchJob] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
+  const [detecting, setDetecting] = useState(false);
+  const [detectorError, setDetectorError] = useState<string | null>(null);
   const [predicting, setPredicting] = useState(false);
   const [predictError, setPredictError] = useState<string | null>(null);
   const [results, setResults] = useState<Results | null>(null);
@@ -45,7 +69,9 @@ export default function App() {
     api.cases()
       .then(({ cases }) => {
         setCases(cases);
-        const firstReal = cases.find((c) => !c.synthetic && !c.error) ?? cases[0];
+        const firstReal = cases.find((c) => c.case_id === "verified-growth" && !c.error)
+          ?? cases.find((c) => c.imported && !c.error)
+          ?? cases.find((c) => !c.synthetic && !c.error) ?? cases[0];
         setCaseId(firstReal?.case_id ?? null);
       })
       .catch((e) => setFatal(message(e)));
@@ -88,7 +114,7 @@ export default function App() {
     if (!caseId) return;
     let cancelled = false;
     current.current = { caseId, revision: null };
-    setDetail(null); setVolumes({}); setErrors({}); setPredictError(null); setCopyForward(false);
+    setDetail(null); setVolumes({}); setErrors({}); setPredictError(null); setBaselineBranches(true);
     api.detail(caseId)
       .then((d) => { if (!cancelled) applyDetail(caseId, d, true); })
       .catch((e) => !cancelled && setFatal(message(e)));
@@ -107,8 +133,89 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (caseId && copyForward && !volumes.baseline) load(caseId, "baseline");
-  }, [caseId, copyForward, volumes.baseline, load]);
+    if (caseId && detail?.case_id === caseId && copyForward && !volumes.baseline && !errors.baseline) load(caseId, "baseline");
+  }, [caseId, detail?.case_id, copyForward, volumes.baseline, errors.baseline, load]);
+
+  const attachContour = async (role: "earlier" | "predicted", file: File) => {
+    if (!caseId || !detail || contourJob) return;
+    const revision = detail.forecast.revision;
+    setContourJob(true);
+    setContourError(null);
+    try {
+      await api.attachContour(caseId, role, file, role === "predicted" ? revision ?? undefined : undefined);
+      if (current.current.caseId !== caseId || current.current.revision !== revision) return;
+      const updated = await api.detail(caseId, detail.forecast.source ?? undefined);
+      if (current.current.caseId !== caseId || current.current.revision !== revision) return;
+      applyDetail(caseId, updated, false);
+      setIsolation(null);
+      setContourRefresh((value) => value + 1);
+      setSelection((previous) => ({ ...previous, visible: { ...previous.visible, nodule_surface: true } }));
+    } catch (error) {
+      if (current.current.caseId === caseId) setContourError(message(error));
+    } finally {
+      setContourJob(false);
+    }
+  };
+
+  const baselinePending = detail?.baseline_branches === "queued" || detail?.baseline_branches === "running";
+  useEffect(() => {
+    if (!baselinePending || !caseId || detail?.case_id !== caseId) return;
+    let cancelled = false;
+    let timer: number;
+    const check = async () => {
+      const revision = current.current.revision;
+      try {
+        const updated = await api.detail(caseId, detail.forecast.source ?? undefined);
+        if (!cancelled && current.current.caseId === caseId && current.current.revision === revision) {
+          applyDetail(caseId, updated, false);
+        }
+      } catch {
+        // The next poll can recover a transient local server interruption.
+      }
+      if (!cancelled) timer = window.setTimeout(check, 2500);
+    };
+    timer = window.setTimeout(check, 2500);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [baselinePending, caseId, detail?.case_id, detail?.forecast.source, applyDetail]);
+
+  const buildBranches = async (role: "earlier" | "predicted") => {
+    if (!caseId || !detail || branchJob || predicting) return;
+    const revision = detail.forecast.revision;
+    setBranchJob(true);
+    setBranchError(null);
+    try {
+      await api.buildAnatomy(caseId, role, role === "predicted" ? revision ?? undefined : undefined);
+      if (current.current.caseId !== caseId || current.current.revision !== revision) return;
+      const updated = await api.detail(caseId, detail.forecast.source ?? undefined);
+      if (current.current.caseId === caseId && current.current.revision === revision) {
+        applyDetail(caseId, updated, false);
+        setSelection((previous) => ({ ...previous, visible: {
+          ...previous.visible, airways: true, pulmonary_vessels: true,
+        } }));
+      }
+    } catch (error) {
+      if (current.current.caseId === caseId) setBranchError(message(error));
+    } finally {
+      setBranchJob(false);
+    }
+  };
+
+  const detectNodules = async () => {
+    if (!caseId || detecting) return;
+    const id = caseId;
+    const revision = current.current.revision;
+    setDetecting(true);
+    setDetectorError(null);
+    try {
+      await api.detectNodules(id);
+      const updated = await api.detail(id, detail?.forecast.source ?? undefined);
+      if (current.current.caseId === id && current.current.revision === revision) applyDetail(id, updated, false);
+    } catch (error) {
+      if (current.current.caseId === id) setDetectorError(message(error));
+    } finally {
+      setDetecting(false);
+    }
+  };
 
   const runForecast = async () => {
     if (!caseId) return;
@@ -120,8 +227,8 @@ export default function App() {
       if (current.current.caseId === id) {
         applyDetail(id, d, false);           // new revision: forecast volume and anatomy refetch
       }
-      setCopyForward(false);
-      setHorizon("12mo");
+
+      setPairing((value) => value === "forecast-actual" ? value : "baseline-forecast");
     } catch (error) {
       setPredictError(error instanceof ApiError && error.code === "model_unavailable"
         ? error.message : `Forecast failed: ${message(error)}. The previous view is unchanged.`);
@@ -132,37 +239,47 @@ export default function App() {
   };
 
   // ---- Columns and their anatomy roles ----
-  const middleRole: MeshKind = copyForward ? "earlier" : "predicted";
-  const roles: MeshKind[] = horizon === "12mo"
-    ? ["earlier", middleRole, ...(detail?.volumes.actual || errors.actual ? ["actual" as const] : [])]
-    : ["earlier"];
+  const pair = PAIRINGS.find(({ id }) => id === pairing) ?? PAIRINGS[0];
+  const scanKeys = pair.scans as readonly VolumeKind[];
+  const roles: MeshKind[] = pair.scans.map((scan) => scan === "baseline" ? "earlier" : scan);
+  const shown = (id: LayerId) => isolation ? id === isolation : selection.visible[id];
 
   const catalogLayers = useMemo(() => {
-    const ids = new Set<LayerId>();
+    const ids = new Set<LayerId>(["nodule_surface"]);
     for (const source of [detail?.layers, detail?.layer_errors]) {
       for (const byRole of Object.values(source ?? {})) Object.keys(byRole ?? {}).forEach((k) => ids.add(k as LayerId));
     }
     return LAYER_ORDER.filter((id) => ids.has(id));
   }, [detail]);
 
-  const wanted: [MeshKind, LayerId][] = [];
+  const sourceRole = (role: MeshKind, id: LayerId): MeshKind =>
+    role === "predicted" && baselineBranches && isBranch(id) ? "earlier" : role;
+  const layerMeta = (role: MeshKind, id: LayerId) => {
+    const meta = detail?.layers[sourceRole(role, id)]?.[id];
+    return role === "predicted" && !baselineBranches && isBranch(id) && meta?.baseline_reference
+      ? undefined : meta;
+  };
+  const wanted = new Map<string, [MeshKind, LayerId]>();
   // Plan fetches only when the details belong to the selected case: right after a case switch
   // one render still holds the previous case's catalogue.
   if (mode === "3d" && detail && detail.case_id === caseId) {
     for (const role of new Set(roles)) {
       for (const id of catalogLayers) {
         if (role === "predicted" && !detail.volumes.predicted) continue;   // no forecast, no forecast anatomy
-        if (selection.visible[id] && detail.layers[role]?.[id]) wanted.push([role, id]);
+        if (shown(id) && layerMeta(role, id)) {
+          const source = sourceRole(role, id);
+          wanted.set(assetKey(source, id), [source, id]);
+        }
       }
     }
   }
-  const assets = useLayerAssets(caseId, scopeOf(detail), wanted);
+  const assets = useLayerAssets(caseId, scopeOf(detail), [...wanted.values()], `${contourRefresh}|${detail?.candidate_search?.revision}`);
 
   // Nodule markers for finding navigation: baseline and observed follow-up only, fetched in both
   // view modes. Forecast markers are never used for navigation.
   const [markers, setMarkers] = useState<{ caseId: string; baseline: MarkerJson[]; actual: MarkerJson[] } | null>(null);
   const markerSources = detail && detail.case_id === caseId
-    ? `${!!detail.layers.earlier?.nodule_markers}|${!!detail.layers.actual?.nodule_markers}` : null;
+    ? `${!!detail.layers.earlier?.nodule_markers}|${!!detail.layers.actual?.nodule_markers}|${detail.candidate_search?.revision}|${selection.visible.nodule_candidates}` : null;
   useEffect(() => {
     if (!caseId || !detail || detail.case_id !== caseId) return;
     const controller = new AbortController();
@@ -171,7 +288,12 @@ export default function App() {
         .then((asset) => (asset.geometry === "points" ? asset.points : []))
         .catch(() => [] as MarkerJson[])   // the panel notes already show why a marker layer failed
       : Promise.resolve([] as MarkerJson[]));
-    Promise.all([fetchRole("earlier"), fetchRole("actual")]).then(([baseline, actual]) => {
+    const candidates = selection.visible.nodule_candidates && detail.layers.earlier?.nodule_candidates
+      ? api.layer(caseId, "earlier", "nodule_candidates", controller.signal)
+          .then((asset) => asset.geometry === "points" ? asset.points : []).catch(() => [] as MarkerJson[])
+      : Promise.resolve([] as MarkerJson[]);
+    Promise.all([fetchRole("earlier"), fetchRole("actual"), candidates]).then(([verified, actual, detected]) => {
+      const baseline = [...verified, ...detected];
       if (!controller.signal.aborted) setMarkers({ caseId, baseline, actual });
     });
     return () => controller.abort();
@@ -187,17 +309,19 @@ export default function App() {
     const layers: RenderLayer[] = [];
     let forecastDerived = 0;
     const notes: React.ReactNode[] = [];
+
     let loading = false;
     for (const id of catalogLayers) {
-      if (!selection.visible[id]) continue;
+      if (!shown(id)) continue;
       const info = LAYER_INFO[id];
-      const meta = detail?.layers[role]?.[id];
+      const source = sourceRole(role, id);
+      const meta = layerMeta(role, id);
       if (!meta) {
-        const reason = detail?.layer_errors[role]?.[id];
-        notes.push(<span className="note-missing">{reason ?? `${info.label} unavailable for this ${ROLE_NAME[role]}`}</span>);
+        const reason = detail?.layer_errors[source]?.[id];
+        notes.push(<span className="note-missing">{reason ?? (id === "nodule_surface" ? (role === "predicted" ? "No usable forecast nodule contour" : "No verified nodule contour for this scan") : `${info.label} unavailable for ${source !== role ? "the baseline anatomy reference" : ROLE_NAME[role]}`)}</span>);
         continue;
       }
-      const asset = assets[assetKey(role, id)];
+      const asset = assets[assetKey(source, id)];
       if (!asset || asset.status === "loading") {
         loading = true;
         notes.push(<><span className="spinner" />Loading {info.short.toLowerCase()}…</>);
@@ -206,8 +330,9 @@ export default function App() {
       if (asset.status === "error") { notes.push(<span className="error">{info.label}: {asset.error}</span>); continue; }
       layers.push({ id, color: info.color, opacity: id === "lung_surface" ? selection.lungOpacity : 1,
         geometry: asset.geometry, points: asset.points });
-      if (!meta.baseline_reference) forecastDerived += 1;
-      if (meta.baseline_reference) notes.push(`${info.label}: baseline reference, not forecast-derived`);
+      if (!meta.baseline_reference && source === role) forecastDerived += 1;
+      if (meta.baseline_reference || source !== role) notes.push(`${info.label}: baseline reference, not forecast-derived`);
+      if (id === "nodule_surface") notes.push(`${meta.label}: ${meta.provenance.segmentation ?? "Contour-derived"}`);
       if (id === "nodule_markers") notes.push(`${meta.label}: ${asset.points?.length ?? 0} marker(s), display only`);
     }
     const origin = copy ? "Baseline anatomy (copy-forward assumes no change)"
@@ -217,7 +342,7 @@ export default function App() {
     return {
       layers,
       notes,
-      tag: `Automatic anatomy · ${origin}${detail?.synthetic ? " · SYNTHETIC" : ""}`,
+      tag: `Anatomy · ${origin}${role === "predicted" ? (baselineBranches ? " · Airways and vessels: Baseline anatomy reference" : " · Airways and vessels: Forecast-derived") : ""}${detail?.synthetic ? " · SYNTHETIC" : ""}`,
       empty: loading ? <><span className="spinner" />Loading anatomy…</>
         : catalogLayers.length === 0 ? "No anatomy assets for this case"
         : "No selected layer is available for this panel",
@@ -248,7 +373,7 @@ export default function App() {
 
   const middleColumn: Column = copyForward
     ? {
-      key: "baseline", title: "Copy-forward (assumes no change)", volume: volumes.baseline ?? null,
+      key: "baseline", title: "Copy-forward · Same baseline anatomy", volume: volumes.baseline ?? null,
       badge: provenanceBadge({ source: "copy_baseline" }), status: statusFor("baseline", "Loading…"),
       overlays: errorOverlay, anatomy: anatomyFor("earlier", true), markerRole: "reference",
     }
@@ -264,28 +389,102 @@ export default function App() {
       anatomy: anatomyFor("predicted"), markerRole: "reference",
     };
 
-  const columns: Column[] = [{
-    key: "earlier", title: "Baseline CT", volume: earlier,
+  const baselineColumn: Column = {
+    key: "earlier", title: "Baseline CT · Month 0", volume: earlier,
     badge: { text: "Earlier scan · model input", tone: "muted" }, status: statusFor("earlier", "Missing"),
     anatomy: anatomyFor("earlier"), markerRole: "baseline",
-  }];
-  if (horizon === "12mo") {
-    columns.push(middleColumn);
-    if (roles.includes("actual")) {
-      columns.push({
-        key: "actual", title: "Actual follow-up CT", volume: actual, fov: covered,
-        overlays: earlier ? { change: { kind: "change", ref: earlier } } : undefined,
-        badge: { text: covered ? "Recorded scan, rigidly aligned · hatched = outside its coverage"
-          : "Recorded scan, rigidly aligned to the baseline grid", tone: "muted" },
-        status: statusFor("actual", "No follow-up scan for this case"),
-        anatomy: anatomyFor("actual"), markerRole: "actual",
-      });
-    }
-  }
+  };
+  const actualColumn: Column = {
+    key: "actual", title: "Actual follow-up CT", volume: actual, fov: covered,
+    overlays: earlier ? { change: { kind: "change", ref: earlier } } : undefined,
+    badge: { text: covered ? "Observed CT · hatched areas lack coverage" : "Observed CT · aligned to baseline", tone: "muted" },
+    status: statusFor("actual", "No observed follow-up CT is available for this case."),
+    anatomy: anatomyFor("actual"), markerRole: "actual",
+  };
+  const columns = pair.scans.map((scan) => scan === "earlier" ? baselineColumn
+    : scan === "actual" ? actualColumn : middleColumn);
 
   const layersDrawer = catalogLayers.length > 0 && (
-    <LayersDrawer layers={catalogLayers} detail={detail} roles={roles} selection={selection} onChange={setSelection} />
+    <>
+      {roles.includes("predicted") && detail?.volumes.predicted && catalogLayers.some(isBranch) && (
+        <label className="group">Forecast airway and vessel source
+          <select value={baselineBranches ? "baseline" : "forecast"}
+            onChange={(event) => setBaselineBranches(event.target.value === "baseline")}>
+            <option value="forecast">Forecast-derived anatomy</option>
+            <option value="baseline">Baseline anatomy reference</option>
+          </select>
+        </label>
+      )}
+        {mode === "3d" && detail?.imported && (
+          <div className="group" aria-label="Build branch surfaces">
+            {baselinePending && <span role="status">Preparing baseline airways and vessels…</span>}
+            {detail.baseline_branches === "failed" && <span role="status">Baseline branches unavailable. CT stays available.</span>}
+            {!baselinePending && !detail.layers.earlier?.airways && (
+              <button disabled={branchJob || predicting} onClick={() => buildBranches("earlier")}>{detail.baseline_branches === "failed" ? "Retry baseline branches" : "Build airway and vessel layers"}</button>
+            )}
+            {!baselineBranches && detail.forecast.source === "live" && !detail.layers.predicted?.airways && (
+              <button disabled={branchJob || predicting} onClick={() => buildBranches("predicted")}>Build forecast-derived branches</button>
+            )}
+            {branchJob && <span role="status">Segmenting airways and vessels…</span>}
+            {branchError && <span role="alert">{branchError}</span>}
+          </div>
+        )}
+      {detail?.imported && <details className="more">
+        <summary>Add a nodule contour</summary>
+        <p className="muted">Use a prepared binary contour NPZ for this exact CT. Markers do not contain a contour.</p>
+        {(["earlier", "predicted"] as const).filter((role) => role === "earlier" || detail.forecast.source === "live").map((role) => (
+          <label key={role} className="group">{role === "earlier" ? "Baseline contour" : "Forecast contour"}
+            <input type="file" accept=".npz" disabled={contourJob || branchJob || predicting}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void attachContour(role, file);
+                event.target.value = "";
+              }} />
+          </label>
+        ))}
+        {contourJob && <p role="status">Building nodule surface…</p>}
+        {contourError && <p role="alert">{contourError}</p>}
+      </details>}
+      <LayersDrawer layers={catalogLayers} roles={roles} selection={selection} onChange={setSelection} isolation={isolation} onIsolate={setIsolation}
+        available={(role, id) => !!layerMeta(role, id)} />
+    </>
   );
+
+  const openCase = (id: string) => {
+    setPairing("baseline-forecast");
+    setIsolation(null);
+    setBranchError(null);
+    setDetectorError(null);
+    setContourError(null);
+    setCaseId(id);
+  };
+
+  const importScan = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!importFile || importing) return;
+    setImportError(null);
+    if (!importFile.name.toLowerCase().endsWith(".npz")) {
+      setImportError("Choose a prepared .npz CT file.");
+      return;
+    }
+    if (importFile.size > 128 * 1024 * 1024) {
+      setImportError("Choose a file of 128 MiB or smaller.");
+      return;
+    }
+    setImporting(true);
+    try {
+      const added = await api.importScan(importFile, importLabel);
+      setCases((previous) => [...previous, added]);
+      setImportFile(null);
+      setImportLabel("");
+      setImportOpen(false);
+      openCase(added.case_id);
+    } catch (error) {
+      setImportError(message(error));
+    } finally {
+      setImporting(false);
+    }
+  };
 
   return (
     <div className="app">
@@ -297,30 +496,22 @@ export default function App() {
         <div className="header-controls">
           <label className="group">
             <span>Case</span>
-            <select value={caseId ?? ""} onChange={(e) => setCaseId(e.target.value)} disabled={!cases.length}
+            <select value={caseId ?? ""} onChange={(e) => openCase(e.target.value)} disabled={!cases.length}
               aria-describedby="case-description">
-              {cases.map((c) => (
-                <option key={c.case_id} value={c.case_id} disabled={!!c.error}>
-                  {c.label}{c.synthetic && !/synthetic/i.test(c.label) ? " · SYNTHETIC" : ""}{c.error ? " (invalid)" : ""}
-                </option>
-              ))}
+              {[false, true].map((imported) => {
+                const group = cases.filter((c) => !!c.imported === imported &&
+                  (imported || DEMO_CASES.has(c.case_id) || showReferenceCases || c.case_id === caseId));
+                return group.length > 0 && <optgroup key={String(imported)} label={imported ? "Imported scans" : "Demo cases"}>
+                  {group.map((c) => <option key={c.case_id} value={c.case_id} disabled={!!c.error}>
+                    {c.case_id === "verified-growth" ? "Nodule grew" : c.case_id === "stable-control" ? "Nodule stayed stable" : c.label}{c.synthetic && !/synthetic/i.test(c.label) ? " · SYNTHETIC" : ""}{c.error ? " (invalid)" : ""}
+                  </option>)}
+                </optgroup>;
+              })}
             </select>
           </label>
-          <div className="group timeline" role="group" aria-label="Forecast horizon">
-            <span>Timeline</span>
-            <button className={horizon === "baseline" ? "on" : ""} aria-pressed={horizon === "baseline"}
-              onClick={() => setHorizon("baseline")}>Baseline</button>
-            <Tip text="Unavailable: no 3-month model output or evaluation exists. Nothing is interpolated.">
-              <button disabled aria-disabled="true">3 mo</button>
-            </Tip>
-            <Tip text="Unavailable: no 6-month model output or evaluation exists. Nothing is interpolated.">
-              <button disabled aria-disabled="true">6 mo</button>
-            </Tip>
-            <button className={horizon === "12mo" ? "on" : ""} aria-pressed={horizon === "12mo"}
-              onClick={() => setHorizon("12mo")}>12 mo</button>
-          </div>
-          <button className="primary" onClick={runForecast} disabled={!caseId || predicting}>
-            {predicting ? <><span className="spinner" />Running forecast…</> : "Run forecast"}
+          <button aria-expanded={importOpen} aria-controls="scan-import" onClick={() => setImportOpen((value) => !value)}>Import scan</button>
+          <button className="primary" onClick={runForecast} disabled={!detail || predicting || branchJob || !model?.available}>
+            {predicting ? <><span className="spinner" />Running forecast…</> : detail?.imported ? "Run 12-month forecast" : "Run forecast"}
           </button>
           <span className={`model-status ${model?.available ? "ok" : "off"}`} role="status">
             {model == null ? (fatal ? "Model status unknown (backend unreachable)" : "Checking model…")
@@ -330,6 +521,30 @@ export default function App() {
         </div>
       </header>
 
+      {importOpen && <form id="scan-import" className="scan-import" onSubmit={importScan}>
+        <h2>Import a baseline CT</h2>
+        <p className="muted">Prepared .npz · 2 mm isotropic · LPS · up to 128 MiB. Files stay on this computer.</p>
+        <div className="header-controls">
+          <label className="group">CT file <input type="file" accept=".npz" required disabled={importing}
+            onChange={(e) => { setImportFile(e.target.files?.[0] ?? null); setImportError(null); }} /></label>
+          <label className="group">Display name <input type="text" maxLength={80} value={importLabel}
+            placeholder="Imported baseline CT" disabled={importing} onChange={(e) => setImportLabel(e.target.value)} /></label>
+          <button type="submit" disabled={!importFile || importing}>{importing ? "Validating scan…" : "Import baseline"}</button>
+        </div>
+        {importing && <p role="status">Validating the CT and preparing its 3D lung surface…</p>}
+        {importError && <p role="alert">{importError}</p>}
+      </form>}
+      {detail?.imported && reference && <p className="import-review num" role="status">
+        Baseline CT ready · {reference.shape_zyx.join(" × ")} voxels (Z/Y/X) · {reference.spacing_xyz_mm.join(" × ")} mm · LPS
+      </p>}
+      {detail && !detail.synthetic && <div className="group">
+        <button onClick={detectNodules} disabled={detecting || predicting || branchJob || baselinePending}>
+          {detecting ? "Searching baseline CT…" : "Find nodule candidates"}
+        </button>
+        {detail.candidate_search && <span role="status">{detail.candidate_search.count}
+          {" AI candidates on the baseline CT · research output"}</span>}
+        {detectorError && <span role="alert">{detectorError}</span>}
+      </div>}
       {fatal && <div className="banner error" role="alert">{fatal}</div>}
       {predictError && <div className="banner error" role="alert">{predictError}</div>}
       {!cases.length && !fatal && (
@@ -343,12 +558,15 @@ export default function App() {
       )}
       {detail?.description && <p id="case-description" className="muted case-description">{detail.description}</p>}
 
-      <div className="summary-row">
-        {results && <Headline results={results} />}
-        {detail && <CaseScores metrics={detail.measured_metrics} synthetic={detail.synthetic}
-          liveShown={predictedMeta?.provenance.source === "live_model"} />}
-      </div>
-      <HowToRead />
+      <section className="comparison" aria-label="Scan comparison">
+        <div><h2>Nodule comparison</h2><p className="muted">Baseline CT and 12-month forecast</p></div>
+        <label className="group">Compare
+          <select value={pairing} onChange={(event) => setPairing(event.target.value as Pairing)}>
+            {PAIRINGS.filter(({ scans }) => !scans.some((scan) => scan === "actual") || detail?.volumes.actual)
+              .map(({ id, label }) => <option value={id} key={id}>{label}</option>)}
+          </select>
+        </label>
+      </section>
 
       <section className="viewer-bar" aria-label="Viewer mode">
         <div className="group" role="group" aria-label="View">
@@ -356,10 +574,6 @@ export default function App() {
           <button className={mode === "slices" ? "on" : ""} aria-pressed={mode === "slices"} onClick={() => setMode("slices")}>CT slices</button>
           <button className={mode === "3d" ? "on" : ""} aria-pressed={mode === "3d"} onClick={() => setMode("3d")}>3D + slices</button>
         </div>
-        <Tip text="Use the earlier scan as the forecast. Assumes no change.">
-          <button className={copyForward ? "on" : ""} aria-pressed={copyForward} disabled={horizon !== "12mo"}
-            onClick={() => setCopyForward((v) => !v)}>Copy-forward</button>
-        </Tip>
         {detail?.forecast.live && detail.forecast.precomputed_available && (
           <div className="group" role="group" aria-label="Forecast shown">
             <span>Forecast</span>
@@ -393,6 +607,13 @@ export default function App() {
           layersDrawer={layersDrawer}
           resetToken={caseId ?? ""}
           findings={findings}
+          onJumpRole={(role) => {
+            const required = role === "baseline" ? "earlier" : "actual";
+            if (!scanKeys.includes(required)) setPairing(detail.volumes.actual ? "baseline-actual" : "baseline-forecast");
+          }}
+          vesselAvailable={roles.some((role) => !!layerMeta(role, "pulmonary_vessels"))}
+          isolation={isolation}
+          onIsolate={setIsolation}
           grid={grid}
           followUpCoverage={detail.volumes.covered ? (volumes.covered ?? null) : undefined}
         />
@@ -401,19 +622,30 @@ export default function App() {
           : <><span className="spinner" />Loading case…</>}</div>
       )}
 
-      <EvaluationResults results={results} error={resultsError} />
+      <details className="more metrics-drawer">
+        <summary>Metrics and definitions</summary>
+        <label className="group"><input type="checkbox" checked={showReferenceCases}
+          onChange={(event) => setShowReferenceCases(event.target.checked)} />Show reference and test cases</label>
+        <p className="muted">Only the annual forecast is available. Observed change and forecast error require a real follow-up.</p>
+        {results && <Headline results={results} />}
+        {detail && <CaseScores metrics={detail.measured_metrics} synthetic={detail.synthetic}
+          liveShown={predictedMeta?.provenance.source === "live_model"} />}
+        <HowToRead />
+        <EvaluationResults results={results} error={resultsError} />
+      </details>
     </div>
   );
 }
 
-function LayersDrawer({ layers, detail, roles, selection, onChange }: {
-  layers: LayerId[]; detail: CaseDetail | null; roles: MeshKind[]; selection: LayerSelection;
+function LayersDrawer({ layers, roles, selection, onChange, available, isolation, onIsolate }: {
+  layers: LayerId[]; roles: MeshKind[]; selection: LayerSelection;
+  available: (role: MeshKind, id: LayerId) => boolean;
+  isolation: LayerId | null;
+  onIsolate: (id: LayerId | null) => void;
   onChange: (s: LayerSelection) => void;
 }) {
   const set = (id: LayerId, value: boolean) => onChange({ ...selection, visible: { ...selection.visible, [id]: value } });
-  const isolate = (id: LayerId) => onChange({
-    ...selection, visible: Object.fromEntries(LAYER_ORDER.map((l) => [l, l === id])) as LayerSelection["visible"],
-  });
+  const isolate = (id: LayerId) => onIsolate(isolation === id ? null : id);
   const uniqueRoles = [...new Set(roles)];
   return (
     <section className="layers" aria-label="Anatomy layers">
@@ -422,7 +654,7 @@ function LayersDrawer({ layers, detail, roles, selection, onChange }: {
         <Tip text="Outline estimated from the CT by an automatic method. Labels under each panel say whether it is baseline, observed follow-up or forecast-derived anatomy.">
           <span className="muted">Automatic anatomy ⓘ</span>
         </Tip>
-        <button onClick={() => onChange(DEFAULT_SELECTION)}>Reset layers</button>
+        <button onClick={() => { onIsolate(null); onChange(DEFAULT_SELECTION); }}>Reset layers</button>
         {!selection.visible.lung_surface && layers.includes("lung_surface") && (
           <button onClick={() => set("lung_surface", true)}>Show lung surface</button>
         )}
@@ -437,16 +669,17 @@ function LayersDrawer({ layers, detail, roles, selection, onChange }: {
       <ul className="layer-list">
         {layers.map((id) => {
           const info = LAYER_INFO[id];
-          const where = uniqueRoles.map((role) => `${ROLE_NAME[role]} ${detail?.layers[role]?.[id] ? "✓" : "—"}`).join(" · ");
+          const where = uniqueRoles.map((role) => `${ROLE_NAME[role]} ${available(role, id) ? "✓" : "—"}`).join(" · ");
+          const present = uniqueRoles.some((role) => available(role, id));
           return (
             <li key={id}>
               <label className="group">
-                <input type="checkbox" checked={selection.visible[id]} onChange={(e) => set(id, e.target.checked)} />
+                <input type="checkbox" checked={isolation ? isolation === id : selection.visible[id]} disabled={!!isolation || !present} onChange={(e) => set(id, e.target.checked)} />
                 <span className="swatch" style={{ background: hex(info.color) }} aria-hidden="true" />
                 {info.label}
               </label>
-              <button onClick={() => isolate(id)} aria-label={`Isolate ${info.label}`}>Isolate</button>
-              <span className="muted">{where}</span>
+              <button disabled={!present} onClick={() => isolate(id)} aria-pressed={isolation === id} aria-label={`Isolate ${info.label}`}>Isolate</button>
+              <span className="muted">{present ? where : id === "nodule_surface" ? "No contour available" : "Unavailable"}</span>
             </li>
           );
         })}
@@ -497,7 +730,7 @@ function withRunTime(badge: Column["badge"], detail: CaseDetail | null): Column[
   if (!badge || !live?.created) return badge;
   const time = new Date(live.created);
   const when = Number.isNaN(time.getTime()) ? live.created : time.toLocaleTimeString();
-  return { ...badge, text: `${badge.text} · run at ${when}` };
+  return { ...badge, text: `${badge.text} · revision ${detail?.forecast.revision} · run at ${when}` };
 }
 
 function CaseScores({ metrics, synthetic, liveShown }: { metrics: MeasuredMetrics; synthetic: boolean; liveShown: boolean }) {
