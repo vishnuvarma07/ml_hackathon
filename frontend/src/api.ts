@@ -40,6 +40,7 @@ export type MeasuredMetrics = {
 export type CaseSummary = { case_id: string; label: string; synthetic: boolean; imported?: boolean; error?: string };
 
 export type CaseDetail = CaseSummary & {
+  auto_contour_available?: boolean;
   candidate_search?: { count: number; revision: string };
   baseline_branches?: "queued" | "running" | "failed" | null;
   description: string;
@@ -181,6 +182,10 @@ export const api = {
     }),
   detail: (id: string, forecast?: ForecastSource) =>
     getJson<CaseDetail>(`/api/cases/${encodeURIComponent(id)}${scopeQuery({ forecast })}`),
+  autoContour: (id: string, point: MarkerJson["xyz_mm"]) =>
+    getJson<{ status: string }>(`/api/cases/${encodeURIComponent(id)}/auto-nodule-contour`, {
+      method: "POST", body: JSON.stringify({ point }), headers: { "Content-Type": "application/json" },
+    }),
   attachContour: (id: string, role: "earlier" | "predicted", file: File, revision?: string) =>
     getJson<{ status: string }>(`/api/cases/${encodeURIComponent(id)}/nodule-contour/${role}` +
       (revision ? `?revision=${encodeURIComponent(revision)}` : ""), {

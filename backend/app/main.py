@@ -1,4 +1,5 @@
 """LungTwin demo API. Run: uvicorn app.main:app --port 8000 (from backend/)."""
+from hashlib import sha256
 import asyncio
 import json
 import os
@@ -19,10 +20,17 @@ from .cases import CaseError, CaseStore, StaleRevision, read_points
 from .config import REPO_ROOT, load_settings
 from .model_adapter import ModelAdapter, ModelUnavailable, PredictionFailed
 from .prepared_import import MAX_UPLOAD, publish_import
-from .nodule_import import write_imported_contour
+from .nodule_import import publish_contour, write_imported_contour
+from .nodule_auto import available as auto_contour_available, segment_point
+from .volumes import GEOMETRY_KEYS
+from pydantic import BaseModel, FiniteFloat
 from .volumes import VolumeError, encode
 
 DISCLAIMER = "Research prototype. Not for clinical use."
+
+
+class ContourPrompt(BaseModel):
+    point: tuple[FiniteFloat, FiniteFloat, FiniteFloat]
 
 
 class ApiError(Exception):
@@ -129,6 +137,8 @@ def create_app(settings=None) -> FastAPI:
     def case_detail(case_id: str, forecast: str | None = None):
         """forecast=live|precomputed picks which forecast fills the predicted slots (default: latest)."""
         detail = guarded(lambda: store.detail(case_id, forecast))
+        model_dir = os.environ.get("LUNGTWIN_NODULE_MODELS")
+        detail["auto_contour_available"] = auto_contour_available(Path(model_dir) if model_dir else None)
         detail["baseline_branches"] = branch_status.get(case_id)
         record = store.directory(case_id) / "candidate-run.local.json"
         if record.is_file():
@@ -223,6 +233,33 @@ def create_app(settings=None) -> FastAPI:
             return {"status": "complete", "role": role, "revision": revision}
         finally:
             branch_lock.release()
+
+    @app.post("/api/cases/{case_id}/auto-nodule-contour")
+    def auto_contour(case_id: str, prompt: ContourPrompt):
+        model_dir = os.environ.get("LUNGTWIN_NODULE_MODELS")
+        if not model_dir or not auto_contour_available(Path(model_dir)):
+            raise ApiError(503, "contour_unavailable", "Experimental contour weights are unavailable.")
+        manifest = guarded(lambda: store.manifest(case_id))
+        folder = store.directory(case_id)
+        existing = guarded(lambda: store.detail(case_id))["layers"].get("earlier", {}).get("nodule_surface")
+        if existing and not existing.get("provenance", {}).get("segmentation", "").startswith("Experimental point-prompted"):
+            raise ApiError(409, "contour_exists", "This baseline already has a reference or uploaded nodule contour.")
+        spec = manifest["volumes"]["earlier"]
+        ct = (folder / spec["file"]).resolve()
+        if folder.resolve() not in ct.parents:
+            raise ApiError(422, "contour_ct", "Invalid baseline CT path.")
+        if not branch_lock.acquire(blocking=False):
+            raise ApiError(409, "anatomy_busy", "Another anatomy job is running. Try again when it finishes.")
+        try:
+            mask, volume = segment_point(ct, spec.get("key", "hu"), prompt.point, Path(model_dir))
+            publish_contour(folder, sha256(ct.read_bytes()).hexdigest(), mask,
+                            {key: getattr(volume, key) for key in GEOMETRY_KEYS},
+                            "Experimental point-prompted contour on baseline CT")
+        except VolumeError as error:
+            raise ApiError(422, "contour_unusable", str(error)) from error
+        finally:
+            branch_lock.release()
+        return {"status": "complete"}
 
     @app.post("/api/cases/{case_id}/nodule-contour/{role}")
     async def attach_contour(case_id: str, role: str, request: Request, revision: str | None = None):

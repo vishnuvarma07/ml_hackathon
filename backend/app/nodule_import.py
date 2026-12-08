@@ -49,6 +49,10 @@ def write_imported_contour(folder: Path, ct: Path, contour: Path, role: str):
     except (OSError, BadZipFile, EOFError, RuntimeError, ValueError, UnicodeError, NotImplementedError) as error:
         raise VolumeError("Could not read the prepared contour NPZ.") from error
 
+    publish_contour(folder, digest, mask, geometry,
+                    "User-supplied contour on this " + ("baseline CT" if role == "earlier" else "forecast revision"))
+
+def publish_contour(folder, digest, mask, geometry, provenance):
     # The web app runs with the project's Python environment. The conforming mesh
     # writer is shared by CT shells, branch masks and contour surfaces.
     from src.mesh import write_mesh
@@ -59,12 +63,12 @@ def write_imported_contour(folder: Path, ct: Path, contour: Path, role: str):
     if data.get("source_sha256", digest) != digest:
         raise VolumeError("Existing anatomy belongs to a different CT.")
     tmp = out / "nodule_surface.tmp.ply"
-    write_mesh(tmp, mask, **geometry)
+    write_mesh(tmp, mask, **{key: np.asarray(value) for key, value in geometry.items()})
     tmp.replace(out / "nodule_surface.ply")
     data["source_sha256"] = digest
     data["layers"]["nodule_surface"] = {
         "file": "nodule_surface.ply",
-        "segmentation": "User-supplied contour on this " + ("baseline CT" if role == "earlier" else "forecast revision"),
+        "segmentation": provenance,
     }
     staged = out / "layers.tmp"
     staged.write_text(json.dumps(data), encoding="utf-8")

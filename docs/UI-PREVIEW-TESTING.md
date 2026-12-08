@@ -39,3 +39,11 @@ The packaged cases and assets stay private and out of Git. A checkpoint is optio
 - Chrome rendered the synthetic 3D and slice preview. The screenshot below uses only the generated phantom.
 
 ![Synthetic LungTwin 3D viewer](ui-preview-synthetic.png)
+
+## Comparison and point-prompted contours
+
+Choose **Copy-forward vs. forecast** on a case with an actual follow-up. The two error overlays use the same follow-up, coverage, and HU scale. The per-case metrics describe the packaged forecast.
+
+In **3D + slices**, click a nodule marker or surface to move the linked CT slices to that location. **Findings** also provides keyboard-accessible jump controls.
+
+For experimental no-file baseline contouring, set LUNGTWIN_NODULE_MODELS to a private directory containing the five trusted caliper-supervised_span-fold1.local.pt through caliper-supervised_span-fold5.local.pt checkpoints. Install PyTorch in the backend environment and restart the server. This contour inference runs on CPU. In **Findings**, select a baseline or AI candidate point and choose **Generate baseline contour**. The single generated surface is shown under **Nodule surface**. Existing reference or uploaded contours are protected. An unusable crop returns an explanation. Forecast contour generation still requires separate validation.

@@ -36,11 +36,15 @@ type Props = {
   mask: LoadedVolume | null;
   initialCursor: Cursor;
   mode: "slices" | "3d";
-  errorLabel: string; // "Forecast error" or "Copy-forward error"
+  errorLabel: string;
+  compareErrors: boolean;
   errorUnavailable: string | null; // why the error overlay is disabled, if it is
   layersDrawer?: React.ReactNode;
   resetToken: string; // camera resets when this changes (new case)
   findings?: Finding[];
+  onAutoContour?: (point: [number, number, number]) => void;
+  contourBusy: boolean;
+  contourMessage: string | null;
   onJumpRole: (role: "baseline" | "actual") => void;
   vesselAvailable: boolean;
   isolation: LayerId | null;
@@ -106,6 +110,10 @@ export function Viewer(props: Props) {
   };
 
   const available = (kind: Exclude<OverlayKind, "none">) => columns.some((c) => c.overlays?.[kind]);
+  const hasError = available("error");
+  useEffect(() => {
+    if (props.compareErrors && hasError) setOverlay("error");
+  }, [props.compareErrors, hasError]);
   useEffect(() => {
     if (overlay !== "none" && !available(overlay)) setOverlay("none");
   }); // eslint-disable-line react-hooks/exhaustive-deps
@@ -192,7 +200,7 @@ export function Viewer(props: Props) {
             <button className={overlay === "change" ? "on" : ""} aria-pressed={overlay === "change"}
               disabled={!available("change")} onClick={() => setOverlay("change")}>Change vs baseline</button>
           </Tip>
-          <Tip text={errorUnavailable ?? `How far the ${errorLabel === "Forecast error" ? "forecast" : "copy-forward"} differs from the actual follow-up.`}>
+          <Tip text={errorUnavailable ?? "Absolute difference from the actual follow-up on a shared HU scale."}>
             <button className={overlay === "error" ? "on" : ""} aria-pressed={overlay === "error"}
               disabled={!available("error")} onClick={() => setOverlay("error")}>{errorLabel}</button>
           </Tip>
@@ -231,6 +239,11 @@ export function Viewer(props: Props) {
               ))}
             </select>
           ) : <span>{selected.id}</span>}
+          {props.onAutoContour && selected.baseline && <button disabled={props.contourBusy || !jumps.baseline.ok}
+            onClick={() => selected.baseline && props.onAutoContour?.(selected.baseline.xyzMm)}>
+            {props.contourBusy ? "Working…" : "Generate baseline contour"}
+          </button>}
+          {props.contourMessage && <span role="alert">{props.contourMessage}</span>}
           {(["baseline", "actual"] as const).map((role) => {
             const target = jumps[role];
             const name = role === "baseline" ? "baseline" : "observed";
@@ -295,7 +308,7 @@ export function Viewer(props: Props) {
           <li>CT: click or drag to move the shared crosshair. ↑/↓ step one slice, PgUp/PgDn five, along the last
             plane used. Alt/Option + scroll also steps.</li>
           <li>3D: drag to rotate, right-drag to pan, scroll to zoom; all panels move together. Alt/Option + drag
-            or scroll moves the cut plane.</li>
+            or scroll moves the cut plane. Click a nodule marker or surface to jump to its CT location.</li>
           <li>Hatching: purple = outside a cropped volume; brown = outside the follow-up scan's coverage. Neither
             is air.</li>
           <li>Probe: {columns.map((c) => `${c.title}: ${valueAt(c.volume) ?? "—"}`).join(" · ")} at voxel
@@ -320,6 +333,18 @@ export function Viewer(props: Props) {
                   <>
                     <SurfaceView link={link} layers={column.anatomy.layers} bounds={bounds} axis={cutAxis}
                       cutMm={cutMm} clip={clip} label={`${column.title}: 3D anatomy`}
+                      onNodulePick={(point) => {
+                        if (!grid) return;
+                        const role = column.markerRole === "actual" ? "actual" : "baseline";
+                        const target = jumpTo({ xyzMm: point, label: "Selected nodule" }, grid,
+                          role === "actual" ? followUpCovered : undefined);
+                        if (!target.ok) return;
+                        const finding = findings.find((item) =>
+                          item[role]?.xyzMm.every((coordinate, i) => coordinate === point[i]));
+                        if (finding) setSelectedId(finding.id);
+                        setCursor(target.cursorZyx);
+                        document.getElementById("ct-slice-" + column.key)?.scrollIntoView({ block: "nearest" });
+                      }}
                       onCutStep={(steps) => stepPlane(activePlane, steps)}
                       onError={(m) => setWebglError(`${m} CT slices still work.`)} />
                     <div className="surface-tag">{column.anatomy.tag}</div>
@@ -335,7 +360,7 @@ export function Viewer(props: Props) {
               </div>
             )}
             {slicePlanes.map((plane) => (
-              <div key={plane} className={show3d ? "cell ct-strip" : "cell"} onPointerDown={() => setActivePlane(plane)}>
+              <div key={plane} id={plane === activePlane ? "ct-slice-" + column.key : undefined} className={show3d ? "cell ct-strip" : "cell"} onPointerDown={() => setActivePlane(plane)}>
                 {column.volume ? (
                   <SlicePanel
                     plane={plane}
@@ -378,11 +403,11 @@ function OverlayLegend({ kind, errorLabel }: { kind: Exclude<OverlayKind, "none"
   }
   return (
     <div className="legend">
-      <span>{errorLabel} |{errorLabel === "Forecast error" ? "forecast" : "copy-forward"} − actual| (HU):</span>
+      <span>{errorLabel} · absolute difference from actual (HU):</span>
       <span className="scale-label">{ERROR_MIN}</span>
       <span className="scale" aria-hidden="true" style={{ background: `linear-gradient(to right, transparent, ${rgb(ERROR_COLOR)})` }} />
       <span className="scale-label">{ERROR_FULL}+</span>
-      <span>painted only where both scans have data (inside the follow-up's coverage) · middle pane only · visual aid,
+      <span>painted only where both scans have data (inside the follow-up's coverage) · same scale in every pane · visual aid,
         not a metric</span>
     </div>
   );

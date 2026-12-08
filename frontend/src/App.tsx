@@ -18,6 +18,7 @@ const PAIRINGS = [
   { id: "baseline-forecast", label: "Baseline vs. forecast", scans: ["earlier", "predicted"] },
   { id: "forecast-actual", label: "Forecast vs. actual", scans: ["predicted", "actual"] },
   { id: "baseline-actual", label: "Baseline vs. actual", scans: ["earlier", "actual"] },
+  { id: "copy-forecast", label: "Copy-forward vs. forecast", scans: ["baseline", "predicted"] },
   { id: "baseline-copy", label: "Baseline vs. copy-forward", scans: ["earlier", "baseline"] },
 ] as const;
 type Pairing = typeof PAIRINGS[number]["id"];
@@ -44,6 +45,8 @@ export default function App() {
   const [pairing, setPairing] = useState<Pairing>("baseline-forecast");
   const [isolation, setIsolation] = useState<LayerId | null>(null);
   const copyForward = pairing === "baseline-copy";
+  const compareErrors = pairing === "copy-forecast";
+  const needsCopy = copyForward || compareErrors;
   const [mode, setMode] = useState<"slices" | "3d">("3d");
   const [showReferenceCases, setShowReferenceCases] = useState(false);
   const [baselineBranches, setBaselineBranches] = useState(true);
@@ -133,8 +136,31 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (caseId && detail?.case_id === caseId && copyForward && !volumes.baseline && !errors.baseline) load(caseId, "baseline");
-  }, [caseId, detail?.case_id, copyForward, volumes.baseline, errors.baseline, load]);
+    if (caseId && detail?.case_id === caseId && needsCopy && !volumes.baseline && !errors.baseline) load(caseId, "baseline");
+  }, [caseId, detail?.case_id, needsCopy, volumes.baseline, errors.baseline, load]);
+
+  const autoContour = async (point: MarkerJson["xyz_mm"]) => {
+    if (!caseId || !detail || contourJob) return;
+    const revision = detail.forecast.revision;
+    setContourJob(true);
+    setContourError(null);
+    try {
+      await api.autoContour(caseId, point);
+      if (current.current.caseId !== caseId || current.current.revision !== revision) return;
+      const updated = await api.detail(caseId, detail.forecast.source ?? undefined);
+      if (current.current.caseId !== caseId || current.current.revision !== revision) return;
+      applyDetail(caseId, updated, false);
+      setContourRefresh((value) => value + 1);
+      setSelection((previous) => ({ ...previous, visible: { ...previous.visible, nodule_surface: true } }));
+      setIsolation(null);
+      setPairing("baseline-forecast");
+      setMode("3d");
+    } catch (error) {
+      if (current.current.caseId === caseId) setContourError(message(error));
+    } finally {
+      setContourJob(false);
+    }
+  };
 
   const attachContour = async (role: "earlier" | "predicted", file: File) => {
     if (!caseId || !detail || contourJob) return;
@@ -369,15 +395,14 @@ export default function App() {
   const earlier = volumes.earlier ?? null;
   const actual = volumes.actual ?? null;
   const covered = volumes.covered ?? null;
-  const errorOverlay = actual ? { error: { kind: "error" as const, ref: actual, coverage: covered } } : {};
+  const errorOverlay = actual && (!detail?.volumes.covered || covered) ? { error: { kind: "error" as const, ref: actual, coverage: covered } } : {};
 
-  const middleColumn: Column = copyForward
-    ? {
+  const copyColumn: Column = {
       key: "baseline", title: "Copy-forward · Same baseline anatomy", volume: volumes.baseline ?? null,
       badge: provenanceBadge({ source: "copy_baseline" }), status: statusFor("baseline", "Loading…"),
       overlays: errorOverlay, anatomy: anatomyFor("earlier", true), markerRole: "reference",
-    }
-    : {
+    };
+  const forecastColumn: Column = {
       key: "predicted", title: "12-month model forecast", volume: volumes.predicted ?? null,
       badge: predicting && predictedMeta ? { text: "Previous run shown while the new forecast runs", tone: "warn" }
         : predictedMeta ? withRunTime(provenanceBadge(predictedMeta.provenance, detail?.synthetic), detail)
@@ -402,7 +427,7 @@ export default function App() {
     anatomy: anatomyFor("actual"), markerRole: "actual",
   };
   const columns = pair.scans.map((scan) => scan === "earlier" ? baselineColumn
-    : scan === "actual" ? actualColumn : middleColumn);
+    : scan === "actual" ? actualColumn : scan === "baseline" ? copyColumn : forecastColumn);
 
   const layersDrawer = catalogLayers.length > 0 && (
     <>
@@ -562,11 +587,16 @@ export default function App() {
         <div><h2>Nodule comparison</h2><p className="muted">Baseline CT and 12-month forecast</p></div>
         <label className="group">Compare
           <select value={pairing} onChange={(event) => setPairing(event.target.value as Pairing)}>
-            {PAIRINGS.filter(({ scans }) => !scans.some((scan) => scan === "actual") || detail?.volumes.actual)
+            {PAIRINGS.filter(({ id, scans }) => id === "copy-forecast"
+              ? detail?.volumes.actual && detail.volumes.baseline && detail.volumes.predicted
+              : !scans.some((scan) => scan === "actual") || detail?.volumes.actual)
               .map(({ id, label }) => <option value={id} key={id}>{label}</option>)}
           </select>
         </label>
       </section>
+
+      {compareErrors && detail && <CaseScores metrics={detail.measured_metrics} synthetic={detail.synthetic}
+        liveShown={predictedMeta?.provenance.source === "live_model"} />}
 
       <section className="viewer-bar" aria-label="Viewer mode">
         <div className="group" role="group" aria-label="View">
@@ -602,11 +632,15 @@ export default function App() {
           initialCursor={initialCursor}
           mode={mode}
           columns={columns}
-          errorLabel={copyForward ? "Copy-forward error" : "Forecast error"}
+          errorLabel={compareErrors ? "Error vs. actual" : copyForward ? "Copy-forward error" : "Forecast error"}
+          compareErrors={compareErrors}
           errorUnavailable={detail.volumes.actual ? null : "needs an actual follow-up scan"}
           layersDrawer={layersDrawer}
           resetToken={caseId ?? ""}
           findings={findings}
+          onAutoContour={detail.auto_contour_available ? autoContour : undefined}
+          contourBusy={contourJob || predicting || branchJob}
+          contourMessage={contourError}
           onJumpRole={(role) => {
             const required = role === "baseline" ? "earlier" : "actual";
             if (!scanKeys.includes(required)) setPairing(detail.volumes.actual ? "baseline-actual" : "baseline-forecast");
