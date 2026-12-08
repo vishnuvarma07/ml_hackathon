@@ -364,3 +364,22 @@ def test_finding_markers_link_roles_and_never_reach_the_model(tmp_path):
         assert set(sent.files) == {"hu", "spacing_xyz", "origin_xyz", "direction_xyz"}
         with np.load(case / "e.npz") as earlier:
             assert np.allclose(sent["hu"], earlier["hu"])
+
+
+def test_contour_mesh_is_distinct_from_marker_and_forecast_reference(tmp_path):
+    client = build(tmp_path)
+    case = tmp_path / "data" / "cases" / "c1"
+    _tiny_ply(case / "contour.ply")
+    manifest_path = case / "case.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["volumes"]["predicted"] = {"file": "e.npz"}
+    manifest["layers"] = {
+        "earlier": {"nodule_surface": {"file": "contour.ply", "segmentation": "Synthetic contour"}},
+        "predicted": {"nodule_surface": {"file": "contour.ply", "derived_from": "earlier"}},
+    }
+    manifest_path.write_text(json.dumps(manifest))
+    detail = client.get("/api/cases/c1").json()
+    assert detail["layers"]["earlier"]["nodule_surface"]["geometry"] == "mesh"
+    assert detail["layer_errors"]["predicted"]["nodule_surface"] == "No usable forecast contour"
+    assert client.get("/api/cases/c1/meshes/earlier/nodule_surface").content.startswith(b"ply\n")
+    assert client.get("/api/cases/c1/meshes/predicted/nodule_surface").status_code == 422

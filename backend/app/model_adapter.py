@@ -133,25 +133,28 @@ class ModelAdapter:
 
     def _surface(self, earlier: Volume, forecast: Volume, forecast_file: Path, job: Path) -> dict:
         """Runs Kai's mesh CLI on the forecast. Never raises; returns a status record."""
-        def unavailable(reason: str) -> dict:
-            (job / "lung_surface.ply").unlink(missing_ok=True)
-            return {"status": "unavailable", "reason": reason}
-
         if (forecast.data.shape != earlier.data.shape
                 or not np.allclose(forecast.origin_xyz, earlier.origin_xyz, atol=1e-3)):
-            return unavailable("the forecast covers only part of the scan, so a lung surface "
-                               "from it would be cut open")
+            return {"status": "unavailable", "reason":
+                    "the forecast covers only part of the scan, so a lung surface from it would be cut open"}
+        return self.extract_surface(forecast_file, job / "lung_surface.ply", SURFACE_SEGMENTATION)
+
+    def extract_surface(self, volume_file: Path, target: Path, segmentation: str) -> dict:
+        """Extract and validate a surface from the supplied CT file."""
+        def unavailable(reason: str) -> dict:
+            target.unlink(missing_ok=True)
+            return {"status": "unavailable", "reason": reason}
+
         if not (self.settings.ml_repo_root / "src" / "mesh.py").is_file():
             return unavailable("Kai's surface code src/mesh.py was not found")
-        target = job / "lung_surface.ply"
-        command = [self.settings.model_python, "-m", "src.mesh", str(forecast_file), str(target)]
+        command = [self.settings.model_python, "-m", "src.mesh", str(volume_file), str(target)]
         started = time.perf_counter()
         try:
             result = subprocess.run(command, cwd=self.settings.ml_repo_root, capture_output=True,
                                     text=True, timeout=self.settings.model_timeout_s)
         except (OSError, subprocess.TimeoutExpired):
             return unavailable("surface extraction did not finish in time")
-        (job / "mesh.log").write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
+        (target.parent / "mesh.log").write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
         if result.returncode != 0 or not target.is_file():
             return unavailable(f"surface extraction failed (exit {result.returncode}); see server job log")
         from .cases import MAX_MESH_BYTES, read_ply_header   # local import avoids a cycle
@@ -162,7 +165,7 @@ class ModelAdapter:
         except (OSError, VolumeError) as error:
             return unavailable(f"the extracted surface is invalid: {error}")
         return {"status": "ok", "seconds": round(time.perf_counter() - started, 2),
-                "segmentation": SURFACE_SEGMENTATION, **info}
+                "segmentation": segmentation, **info}
 
 
 def _sha256(path: Path) -> str:

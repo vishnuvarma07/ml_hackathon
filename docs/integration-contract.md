@@ -178,6 +178,7 @@ Optional `case.json` key, indexed by scan role and an **allowlisted** layer id:
 | `lung_surface` | PLY mesh | Legacy `meshes` entries appear as this layer; no repackaging needed |
 | `airways` | PLY mesh | |
 | `pulmonary_vessels` | PLY mesh | Separate artery/vein ids only when Kai supplies reviewed separate labels |
+| `nodule_surface` | PLY mesh | LPS contour-derived mesh. Predicted role requires forecast revision and a contour from that forecast. |
 | `nodule_markers` | JSON points | `{"coordinate_frame": "LPS_mm", "points": [{"xyz_mm": [x, y, z], "label": "...", "finding_id": "F1"}]}`, 1–500 points, drawn as 3 mm spheres, display only. `finding_id` is optional (letters, digits, `_ . -`, unique per file); the same id in the `earlier` and `actual` files links one finding (section 10) |
 | `ribs_spine` | PLY mesh | Optional slot |
 
@@ -241,3 +242,19 @@ Implements section 1 of [NODULE-VIEWER-HANDOFF.md](NODULE-VIEWER-HANDOFF.md).
   acceptance case: baseline → XYZ [10, 10, 10], actual → [12, 15, 12], coronal +9.1 mm then −0.9 mm,
   plane switches keep the cursor, missing / outside-grid / outside-coverage cases.
 
+
+The forecast anatomy source switch changes only airways and pulmonary vessels. Baseline anatomy reference reuses the earlier-role meshes and retains its source label alongside live or packaged CT. The forecast lung shell and any qualified nodule surface keep their own source.
+
+### Local baseline import
+
+The comparison preview accepts a prepared baseline-only NPZ at POST /api/cases/import. Send the file as application/octet-stream with an optional percent-encoded display name in X-Case-Label. The predictable inputs are hu, spacing_xyz, origin_xyz, and direction_xyz, with a 2 mm isotropic LPS grid. The endpoint accepts up to 128 MiB, 30 million voxels, and 512 voxels per axis. An accepted import publishes only the earlier CT under a generated case ID.
+
+For a folder with one classic CT series, first run the existing preprocessor from the ML checkout:
+
+    .\.venv\Scripts\python.exe -m src.preprocess --dicom "<single-series-folder>" --output "<private-folder>\baseline.npz"
+
+Then use Import scan. If the source contains multiple series, prepare the intended series in its own directory before running the preprocessor. Browser DICOM folder selection is not available in this revision.
+
+### Same-case nodule surface
+
+In 3D + slices, open Layers and Add a nodule contour. The local contour NPZ contains a nonempty boolean mask (ZYX), spacing_xyz, origin_xyz, direction_xyz, and scalar ct_sha256. ct_sha256 is the SHA-256 of the exact CT NPZ stored by the case, either earlier.npz or the current run's forecast.npz. Derive the mask from that scan and retain its source documentation. A matching file hash proves linkage, not clinical accuracy. An imported contour is labeled user-supplied. Baseline contours stay in the baseline panel and forecast contours stay with their exact forecast revision. The existing marker tools remain available for point-only cases.

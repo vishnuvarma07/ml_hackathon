@@ -51,6 +51,12 @@ def anatomy() -> tuple[np.ndarray, np.ndarray]:
     return airways, vessels & ~airways
 
 
+def nodule_mask(radius: float) -> np.ndarray:
+    z, y, x = np.indices(SHAPE, dtype=np.float32)
+    cz, cy, cx = (n / 2 for n in SHAPE)
+    return (x - cx - 30) ** 2 + (y - cy + 6) ** 2 + (z - cz - 10) ** 2 <= radius ** 2
+
+
 def phantom(nodule_radius_vox: float, seed: int) -> np.ndarray:
     z, y, x = np.indices(SHAPE, dtype=np.float32)
     cz, cy, cx = (n / 2 for n in SHAPE)
@@ -65,7 +71,7 @@ def phantom(nodule_radius_vox: float, seed: int) -> np.ndarray:
     hu[heart] = 40
     spine = ((x - cx) / 7) ** 2 + ((y - cy - 33) / 7) ** 2 <= 1
     hu[spine & body] = 400
-    nodule = (x - cx - 30) ** 2 + (y - cy + 6) ** 2 + (z - cz - 10) ** 2 <= nodule_radius_vox ** 2
+    nodule = nodule_mask(nodule_radius_vox)
     airways, vessels = anatomy()
     hu[vessels & body] = 40
     hu[airways & body] = -1000
@@ -161,15 +167,19 @@ def main():
         {"xyz_mm": shifted, "label": "SYNTHETIC test marker", "finding_id": "F1"},
         {"xyz_mm": uncovered, "label": "SYNTHETIC marker outside coverage", "finding_id": "F3"}]}),
         encoding="utf-8")
+    write_surface(folder / "earlier_nodule.ply", nodule_mask(3))
+    write_surface(folder / "actual_nodule.ply", nodule_mask(5) & covered)
     synthetic = "synthetic phantom geometry (test only)"
     manifest["layers"] = {
-        "earlier": {"airways": {"file": "airways.ply", "segmentation": synthetic},
+        "earlier": {"nodule_surface": {"file": "earlier_nodule.ply", "segmentation": synthetic},
+                    "airways": {"file": "airways.ply", "segmentation": synthetic},
                     "pulmonary_vessels": {"file": "vessels.ply", "segmentation": synthetic},
                     "nodule_markers": {"file": "nodules.json", "segmentation": synthetic,
                                        "label": "Nodule markers (SYNTHETIC)"}},
         "predicted": ({} if args.no_crop_fixture else
                       {"airways": {"file": "airways.ply", "segmentation": synthetic, "derived_from": "earlier"}}),
-        "actual": {"airways": {"file": "airways.ply", "segmentation": synthetic},
+        "actual": {"nodule_surface": {"file": "actual_nodule.ply", "segmentation": synthetic},
+                   "airways": {"file": "airways.ply", "segmentation": synthetic},
                    "nodule_markers": {"file": "actual_nodules.json", "segmentation": synthetic,
                                       "label": "Nodule markers (SYNTHETIC)",
                                       "note": "Observed on the follow-up, registered to the baseline grid"},

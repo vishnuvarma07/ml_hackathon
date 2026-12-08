@@ -27,6 +27,8 @@ LAYERS = {
     "lung_surface": ("Lung surface", "mesh"),
     "airways": ("Airways", "mesh"),
     "pulmonary_vessels": ("Pulmonary vessels", "mesh"),
+    "nodule_surface": ("Nodule surface", "mesh"),
+    "nodule_candidates": ("AI nodule candidates", "points"),
     "nodule_markers": ("Verified nodule markers", "points"),
     "ribs_spine": ("Ribs and spine", "mesh"),
 }
@@ -223,6 +225,32 @@ class CaseStore:
                     catalog.setdefault(role, {})[layer_id] = ref
         return catalog
 
+    def generated_layers(self, case_id: str, kind: str, source: str | None = None, revision: str | None = None) -> tuple[Path, dict, dict]:
+        """Resolve local generated surfaces against the immutable CT run that owns them."""
+        folder = self.directory(case_id)
+        provenance = {}
+        if kind == "predicted" and source == "live":
+            live = self.live_run(case_id)
+            if revision is not None and (live is None or live["revision"] != revision):
+                raise StaleRevision("That forecast run is no longer the one selected; reload the case")
+            if live is None or live["revision"] == "legacy":
+                return folder, {}, provenance
+            folder = live["volume_file"].parent
+            provenance = {"source": "live_model", "forecast_revision": live["revision"],
+                          "checkpoint_sha256": live["provenance"].get("checkpoint_sha256")}
+        elif kind != "earlier":
+            return folder, {}, provenance
+        folder = (folder / "internal-anatomy").resolve()
+        try:
+            entries = json.loads((folder / "layers.json").read_text(encoding="utf-8"))["layers"]
+        except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+            return folder, {}, provenance
+        if not isinstance(entries, dict):
+            return folder, {}, provenance
+        return folder, {key: entry for key, entry in entries.items()
+                        if key in ("airways", "pulmonary_vessels", "nodule_surface")
+                        and isinstance(entry, dict) and entry.get("file") == f"{key}.ply"}, provenance
+
     def layer(self, case_id: str, kind: str, layer_id: str, forecast: str | None = None,
               revision: str | None = None) -> tuple[Path, dict]:
         """One anatomy asset (binary PLY mesh or JSON points) in LPS millimetres."""
@@ -234,11 +262,37 @@ class CaseStore:
         source = self._check_revision(case_id, forecast, revision) if kind == "predicted" else None
         if source == "live" and layer_id == "lung_surface":
             return self._live_surface(case_id)
+        folder, generated, provenance = self.generated_layers(case_id, kind, source, revision)
+        if layer_id in generated:
+            ref = generated[layer_id]
+            file = (folder / ref["file"]).resolve()
+            if folder not in file.parents or not file.is_file() or file.stat().st_size > MAX_MESH_BYTES:
+                raise VolumeError(f"{label} generated mesh missing or invalid")
+            return file, {**read_ply_header(file), "kind": kind, "layer": layer_id,
+                          "label": label, "geometry": "mesh", "units": "LPS millimetres",
+                          "baseline_reference": False,
+                          "provenance": {**provenance, "segmentation": ref["segmentation"]}}
+        if kind == "earlier" and layer_id == "nodule_candidates":
+            points = self.directory(case_id) / "candidate-points.local.json"
+            if not points.is_file():
+                raise VolumeError("No baseline candidate markers")
+            return points, {"kind": kind, "layer": layer_id, "label": label, "geometry": "points",
+                            "units": "LPS millimetres", "baseline_reference": False,
+                            "points": len(read_points(points)), "provenance": {"source": "baseline detector"}}
         ref = self.layer_catalog(self.manifest(case_id)).get(kind, {}).get(layer_id)
         role_name = {"earlier": "baseline", "predicted": "forecast", "actual": "follow-up"}[kind]
         if not ref:
+            if kind == "earlier" and layer_id == "lung_surface":
+                status = self.manifest(case_id).get("baseline_surface", {})
+                if status.get("status") == "unavailable":
+                    raise VolumeError(f"Baseline lung surface unavailable: {status['reason']}")
             raise VolumeError(f"{label} unavailable for this {role_name}")
         derived_from = ref.get("derived_from")
+        if layer_id == "nodule_surface":
+            if ref.get("geometry", default_geometry) != "mesh":
+                raise VolumeError("Nodule surface requires a contour mesh")
+            if kind == "predicted" and (derived_from == "earlier" or not ref.get("forecast_revision")):
+                raise VolumeError("No usable forecast contour")
         # A live run replaces the forecast; forecast-derived assets no longer match it.
         if source == "live" and derived_from != "earlier":
             raise VolumeError(f"The stored forecast {label.lower()} belongs to the precomputed forecast, "
@@ -286,7 +340,8 @@ class CaseStore:
     def summary(self, case_id: str) -> dict:
         manifest = self.manifest(case_id)
         return {"case_id": case_id, "label": manifest.get("label", case_id),
-                "synthetic": bool(manifest.get("synthetic", False))}
+                "synthetic": bool(manifest.get("synthetic", False)),
+                "imported": bool(manifest.get("imported", False))}
 
     def detail(self, case_id: str, forecast: str | None = None) -> dict:
         manifest = self.manifest(case_id)
@@ -309,10 +364,17 @@ class CaseStore:
                 errors[kind] = str(error)
         meshes, mesh_errors, layers, layer_errors = {}, {}, {}, {}
         catalog = self.layer_catalog(manifest)
+        points = self.directory(case_id) / "candidate-points.local.json"
+        if points.is_file():
+            catalog.setdefault("earlier", {})["nodule_candidates"] = {}
         if source == "live":
             catalog.setdefault("predicted", {}).setdefault("lung_surface", {})
         elif source is None:
             catalog.pop("predicted", None)
+        for kind in ("earlier", "predicted"):
+            _, generated, _ = self.generated_layers(case_id, kind, source)
+            if generated:
+                catalog.setdefault(kind, {}).update(generated)
         for kind, entries in catalog.items():
             for layer_id in entries:
                 try:
@@ -325,6 +387,11 @@ class CaseStore:
                     layer_errors.setdefault(kind, {})[layer_id] = str(error)
                     if layer_id == "lung_surface":
                         mesh_errors[kind] = str(error)
+        baseline_surface = manifest.get("baseline_surface")
+        if baseline_surface and baseline_surface["status"] == "unavailable":
+            layer_errors.setdefault("earlier", {})["lung_surface"] = (
+                f"Baseline lung surface unavailable: {baseline_surface['reason']}"
+            )
         return {
             **self.summary(case_id),
             "description": manifest.get("description", ""),

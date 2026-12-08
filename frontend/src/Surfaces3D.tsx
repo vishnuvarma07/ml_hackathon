@@ -95,6 +95,7 @@ type Props = {
   cutMm: number;
   clip: boolean;
   label: string; // accessible name of the 3D panel
+  onNodulePick: (point: MarkerPoint["xyz_mm"]) => void;
   onCutStep: (steps: number) => void; // Alt + drag / Alt + wheel moves the cut plane
   onError: (message: string) => void; // WebGL could not start
 };
@@ -107,12 +108,14 @@ type Scene = {
   render: () => void;
 };
 
-export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, onCutStep, onError }: Props) {
+export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, onNodulePick, onCutStep, onError }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const labels = useRef<(HTMLSpanElement | null)[]>([]);
   const parts = useRef<Scene | null>(null);
   const stepRef = useRef(onCutStep);
   stepRef.current = onCutStep;
+  const pickRef = useRef(onNodulePick);
+  pickRef.current = onNodulePick;
   const errorRef = useRef(onError);
   errorRef.current = onError;
 
@@ -129,7 +132,7 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.localClippingEnabled = true;
-    renderer.setClearColor(0x05070a);
+    renderer.setClearColor(0x141a1c);
     renderer.domElement.setAttribute("aria-label", label);
     renderer.domElement.setAttribute("role", "img");
     element.prepend(renderer.domElement);
@@ -145,9 +148,9 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
     const quad = new THREE.Group();
     const quadGeometry = new THREE.PlaneGeometry(1, 1);
     const quadMaterials = [
-      new THREE.MeshBasicMaterial({ color: 0xffc800, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
+      new THREE.MeshBasicMaterial({ color: 0xe6b56d, transparent: true, opacity: 0.14, side: THREE.DoubleSide,
         depthWrite: false }),
-      new THREE.LineBasicMaterial({ color: 0xffc800 }),
+      new THREE.LineBasicMaterial({ color: 0xe6b56d }),
     ];
     const edges = new THREE.EdgesGeometry(quadGeometry);
     quad.add(new THREE.Mesh(quadGeometry, quadMaterials[0]));
@@ -197,18 +200,43 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
 
     // Alt + drag or Alt + wheel moves the cut plane instead of the camera.
     let dragY: number | null = null;
+    let clickStart: { id: number; x: number; y: number } | null = null;
+    const ray = new THREE.Raycaster();
+    const canvas = renderer.domElement;
     const onDown = (event: PointerEvent) => {
+      clickStart = event.target === canvas && event.isPrimary && event.button === 0 && !event.altKey
+        ? { id: event.pointerId, x: event.clientX, y: event.clientY } : null;
       if (!event.altKey) return;
       event.stopPropagation(); event.preventDefault();
       dragY = event.clientY;
       element.setPointerCapture(event.pointerId);
     };
     const onMove = (event: PointerEvent) => {
+      if (clickStart && Math.hypot(event.clientX - clickStart.x, event.clientY - clickStart.y) > 5) {
+        clickStart = null;
+      }
       if (dragY == null) return;
       const steps = Math.trunc((dragY - event.clientY) / 4);
       if (steps) { dragY -= steps * 4; stepRef.current(steps); }
     };
-    const onUp = () => { dragY = null; };
+    const cancelPick = () => { dragY = null; clickStart = null; };
+    const onUp = (event: PointerEvent) => {
+      const start = clickStart;
+      cancelPick();
+      if (!start || start.id !== event.pointerId || event.altKey ||
+        Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      link.camera.aspect = rect.width / rect.height;
+      link.camera.updateProjectionMatrix();
+      ray.setFromCamera(new THREE.Vector2(
+        2 * (event.clientX - rect.left) / rect.width - 1,
+        1 - 2 * (event.clientY - rect.top) / rect.height,
+      ), link.camera);
+      const hit = ray.intersectObjects(group.children.filter((mesh) => mesh.userData.nodule), false)
+        .find((item) => !item.object.userData.clipped || plane.distanceToPoint(item.point) >= 0);
+      if (hit) pickRef.current(hit.object.userData.markerCenter ?? hit.point.toArray());
+    };
     const onWheel = (event: WheelEvent) => {
       if (!event.altKey) return;
       event.stopPropagation(); event.preventDefault();
@@ -217,6 +245,7 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
     element.addEventListener("pointerdown", onDown, { capture: true });
     element.addEventListener("pointermove", onMove);
     element.addEventListener("pointerup", onUp);
+    element.addEventListener("pointercancel", cancelPick);
     element.addEventListener("wheel", onWheel, { capture: true, passive: false });
     const observer = new ResizeObserver(render);
     observer.observe(element);
@@ -226,6 +255,7 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
       element.removeEventListener("pointerdown", onDown, { capture: true });
       element.removeEventListener("pointermove", onMove);
       element.removeEventListener("pointerup", onUp);
+      element.removeEventListener("pointercancel", cancelPick);
       element.removeEventListener("wheel", onWheel, { capture: true });
       controls.removeEventListener("change", onChange);
       controls.dispose();
@@ -258,6 +288,8 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
         const mesh = new THREE.Mesh(layer.geometry, material);
         mesh.renderOrder = transparent ? 2 : 1;
         mesh.userData.ownsGeometry = false;
+        mesh.userData.nodule = layer.id === "nodule_surface";
+        mesh.userData.clipped = clip;
         p.group.add(mesh);
       } else if (layer.points) {
         const sphere = new THREE.SphereGeometry(MARKER_RADIUS_MM, 16, 12);
@@ -265,6 +297,9 @@ export function SurfaceView({ link, layers, bounds, axis, cutMm, clip, label, on
           const mesh = new THREE.Mesh(sphere, material);
           mesh.position.set(...point.xyz_mm);
           mesh.userData.ownsGeometry = true;
+          mesh.userData.nodule = layer.id === "nodule_markers" || layer.id === "nodule_candidates";
+          mesh.userData.markerCenter = point.xyz_mm;
+          mesh.userData.clipped = clip;
           p.group.add(mesh);
         }
       } else {
